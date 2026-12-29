@@ -6,8 +6,11 @@ import XCTest
 final class SheafSettingsTransferTests: SheafUITestCase {
     func testHeldShareNotice() async throws {
         try await launchSheaf(extraArguments: ["-SheafPassageFixture", UUID().uuidString, "--sheaf-smoke-held-share"])
-        await tap(app.navigationBars.buttons["Library"].firstMatch, "Library")
-        await tap(app.buttons["Settings"].firstMatch, "Settings")
+        // Both the toolbar and the Library menu have a button named Settings.
+        // Open the sheet directly and wait for it before scrolling its list.
+        await tap(app.buttons["library.settings"].firstMatch, "the Settings button")
+        let settings = app.navigationBars["Settings"].firstMatch
+        await waitUntil("Settings opens") { settings.exists && settings.buttons["Done"].isHittable }
         let notice = app.descendants(matching: .any)["settings.heldShare"].firstMatch
         for _ in 0..<3 where !notice.exists { window.swipeUp() }
         await waitUntil("Settings explains the held share") { notice.exists && notice.label.contains("verify") }
