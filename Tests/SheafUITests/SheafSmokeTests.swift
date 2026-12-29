@@ -284,6 +284,9 @@ import XCTest
             self.app.staticTexts["Match 1 of 1"].firstMatch.exists &&
             self.app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'meadow'")).firstMatch.exists
         }
+        // Find can settle at its medium height with the keyboard still above
+        // the delayed-count control. Expand the sheet without resubmitting.
+        if !release.isHittable { app.navigationBars["Find"].firstMatch.swipeUp() }
         await tap(release, "deliver the older count last")
         await waitUntil("the late count is released") { !release.exists }
         XCTAssertTrue(app.staticTexts["Match 1 of 1"].firstMatch.exists)

@@ -60,11 +60,13 @@ import XCTest
             shot.name = "timeout"; shot.lifetime = .keepAlways
             add(shot)
         }
-        let tree = XCTAttachment(string: app.debugDescription)
+        // The app's menu bar can include recent documents. Keep both forms
+        // of failure evidence limited to the fixture windows.
+        let windows = app.windows.allElementsBoundByIndex.map(\.debugDescription).joined(separator: "\n")
+        let tree = XCTAttachment(string: windows)
         tree.name = "accessibility tree"; tree.lifetime = .keepAlways
         add(tree)
-        // Only the windows: the menu bar lists the person's recent documents.
-        print("SHEAF-TREE-BEGIN\n" + app.windows.allElementsBoundByIndex.map(\.debugDescription).joined(separator: "\n") + "\nSHEAF-TREE-END")
+        print("SHEAF-TREE-BEGIN\n" + windows + "\nSHEAF-TREE-END")
         XCTFail("Timed out after \(Int(timeout)) s waiting until \(description)", file: file, line: line)
     }
 
@@ -231,6 +233,18 @@ import XCTest
         await waitUntil("the library is shown as covers again") { self.covers().count == all }
     }
 
+    /// Page one is also visible in Continuous, where Zoom Out can go below
+    /// the fit. Wait for the PDF to load, then verify the layout itself.
+    private func showSinglePage(in layout: XCUIElement, file: StaticString = #filePath, line: UInt = #line) async {
+        let page = app.windows.firstMatch.staticTexts.matching(NSPredicate(format: "value == '1 of 12'")).firstMatch
+        let single = layout.radioButtons["1-up"].firstMatch
+        await waitUntil("the guide loads and offers 1-up", file: file, line: line) {
+            page.exists && single.exists && single.isEnabled && single.isHittable
+        }
+        if (layout.value as? String) != "1-up" { single.click() }
+        await waitUntil("the toolbar confirms 1-up", file: file, line: line) { (layout.value as? String) == "1-up" }
+    }
+
     private func pageTile(_ page: Int) -> XCUIElement {
         app.windows.firstMatch.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Page \(page)")).firstMatch
     }
@@ -242,13 +256,11 @@ import XCTest
         await expand(branch("library"), until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
         let toolbar = app.windows.firstMatch.toolbars.firstMatch
         let larger = toolbar.buttons["reader.thumbnails.larger"].firstMatch
         let usual = toolbar.buttons["reader.thumbnails.usual"].firstMatch
         let smaller = toolbar.buttons["reader.thumbnails.smaller"].firstMatch
-        // The layout is kept between launches, so start from a single page.
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("a single page has no thumbnail-size buttons") { !larger.exists }
         // The layout is kept between launches; the other tests expect a single page.
         addTeardownBlock { @MainActor in
@@ -355,8 +367,7 @@ import XCTest
         await expand(branch("library"), until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the reader shows the guide's first page") { self.showsPage("Page 1 of 12") }
         addTeardownBlock { @MainActor in
             if layout.exists { layout.radioButtons["1-up"].firstMatch.click() }
@@ -392,7 +403,8 @@ import XCTest
         XCTAssertTrue(cover.exists && cover.isEnabled, "Separate Cover Page is offered while a PDF is open")
         cover.click()
         pdfMenu.click(); cover.click()
-        app.typeKey("1", modifierFlags: .command)
+        // Target the window on the reader's display after the menu closes.
+        app.windows.firstMatch.typeKey("1", modifierFlags: .command)
         await waitUntil("Command-1 returns to one page") { (layout.value as? String) == "1-up" }
     }
 
@@ -403,8 +415,7 @@ import XCTest
         await expand(branch("library"), until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the reader shows the guide's first page") { self.showsPage("Page 1 of 12") }
         let pdfMenu = app.menuBars.menuBarItems["PDF"].firstMatch
         let zoomIn = menuItem("Zoom In"), zoomOut = menuItem("Zoom Out"), fit = menuItem("Zoom to Fit")
@@ -426,8 +437,7 @@ import XCTest
         await expand(branch("library"), until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the reader shows the guide's first page") { self.showsPage("Page 1 of 12") }
         let pdfMenu = app.menuBars.menuBarItems["PDF"].firstMatch
         pdfMenu.click()
@@ -435,7 +445,7 @@ import XCTest
         menuItem("Find in PDF…").click()
         // The sheet's one field, which opens with the cursor in it.
         let field = app.windows.firstMatch.sheets.firstMatch.textFields.firstMatch
-        await waitUntil("Find opens") { field.exists }
+        await waitUntil("Find accepts input") { field.exists && field.isEnabled && field.isHittable }
         // The fixture has "retrieval" once on each of its 12 pages.
         field.typeText("retrieval")
         let done = app.windows.firstMatch.sheets.firstMatch.buttons["Done"].firstMatch
@@ -485,14 +495,13 @@ import XCTest
         guide.click()
         let window = app.windows.firstMatch
         let layout = window.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the guide opens at its first page") { self.showsPage("Page 1 of 12") }
         app.menuBars.menuBarItems["PDF"].firstMatch.click()
         menuItem("Find in PDF…").click()
         let sheet = window.sheets.firstMatch
         let field = sheet.textFields.firstMatch
-        await waitUntil("Find opens") { field.exists }
+        await waitUntil("Find accepts input") { field.exists && field.isEnabled && field.isHittable }
         field.typeText("orchard\n")
         func element(_ id: String) -> XCUIElement {
             sheet.descendants(matching: .any).matching(identifier: id).firstMatch
@@ -601,8 +610,7 @@ import XCTest
         await expand(branch("library"), until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the reader shows the guide's first page") { self.showsPage("Page 1 of 12") }
         // A click on the page gives the reader the keyboard.
         let window = app.windows.firstMatch
@@ -842,8 +850,7 @@ import XCTest
         await expand(library, until: guide, "the Library branch")
         guide.click()
         let layout = app.windows.firstMatch.radioGroups["reader.layout"].firstMatch
-        await waitUntil("the reader's layout control appears") { layout.exists }
-        layout.radioButtons["1-up"].firstMatch.click()
+        await showSinglePage(in: layout)
         await waitUntil("the reader shows the guide's first page") { self.showsPage("Page 1 of 12") }
         // A place past the first page puts the guide under Continue Reading.
         app.menuBars.menuBarItems["PDF"].firstMatch.click()
@@ -907,7 +914,7 @@ import XCTest
         menuItem("Find in PDF…").click()
         let sheet = window.sheets.firstMatch
         let field = sheet.textFields.firstMatch
-        await waitUntil("Find opens") { field.exists }
+        await waitUntil("Find accepts input") { field.exists && field.isEnabled && field.isHittable }
         field.typeText("abc")
         await waitUntil("the Find field holds abc") { (field.value as? String) == "abc" }
         app.typeKey(.delete, modifierFlags: .command)

@@ -161,8 +161,9 @@ import UIKit
         let field = nameField
         let create = sheet.buttons["Create"].firstMatch
         let reason = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] 'already'")).firstMatch
-        await waitUntil("the name field is empty") { isEmpty(field) }
-        XCTAssertFalse(create.isEnabled, "Create should be disabled while the name is empty")
+        await waitUntil("the name is empty and Create is disabled") {
+            isEmpty(field) && create.exists && !create.isEnabled
+        }
         await tap(field, "the collection name field")
         field.typeText(" ")
         await waitUntil("the field holds the space that was typed") { field.value as? String == " " }
@@ -206,7 +207,9 @@ import UIKit
             field.value as? String == taken && reason.exists && !create.isEnabled
         }
 
-        await tap(sheet.buttons["Cancel"].firstMatch, "the Cancel button")
+        let cancel = sheet.buttons["Cancel"].firstMatch
+        await waitForStablePosition(cancel, "the Cancel button")
+        cancel.tap()
         await waitUntil("the New collection sheet closes") { !sheet.exists && !field.exists }
         XCTAssertEqual(app.alerts.count, 0, "Cancel should not show an alert")
         await waitUntil("the sidebar lists the collection \(taken) once, as before") { branches.count == 1 }
@@ -260,8 +263,10 @@ import UIKit
         // Past the end of the name, so the insertion point is after its last letter.
         field.coordinate(withNormalizedOffset: CGVector(dx: 0.95, dy: 0.5)).tap()
         field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: added.count))
-        await waitUntil("the name field is empty") { isEmpty(field) }
-        XCTAssertFalse(rename.isEnabled, "Rename should be disabled while the name is empty")
+        // The field can report its placeholder before the toolbar has updated.
+        await waitUntil("the name is empty and Rename is disabled") {
+            isEmpty(field) && rename.exists && !rename.isEnabled
+        }
 
         field.typeText(typed)
         await waitUntil("the sheet keeps \"\(typed)\" in its field and says that \"\(taken)\" already exists, before any button is tapped") {
@@ -501,27 +506,47 @@ import UIKit
         await waitUntil("the file picker closes and the library is still there") { !cancel.exists && self.libraryBranch.exists }
     }
 
+    /// The iPad sheet moves when the keyboard appears, and the toolbar moves as
+    /// the sidebar closes. A control can already be hittable during either move.
+    private func waitForStablePosition(_ control: XCUIElement, _ name: String,
+                                       file: StaticString = #filePath, line: UInt = #line) async {
+        var previous = CGRect.null
+        var since = ContinuousClock.now
+        await waitUntil("\(name) is ready", file: file, line: line) {
+            guard control.exists, control.isHittable else { previous = .null; return false }
+            let frame = control.frame
+            if frame != previous {
+                previous = frame
+                since = .now
+            }
+            return !frame.isEmpty && since.duration(to: .now) >= .milliseconds(600)
+        }
+    }
+
+    private func selectLayout(_ index: Int, showing target: XCUIElement,
+                              file: StaticString = #filePath, line: UInt = #line) async {
+        let layout = app.segmentedControls["overview.layout"].firstMatch
+        let segment = layout.buttons.element(boundBy: index)
+        await waitForStablePosition(segment, "the layout control", file: file, line: line)
+        if !segment.isSelected {
+            segment.tap()
+            if !target.waitForExistence(timeout: 3), !segment.isSelected {
+                // Hold inside the desired segment if the first tap missed during layout.
+                await waitForStablePosition(segment, "the layout control", file: file, line: line)
+                if !segment.isSelected { segment.press(forDuration: 0.2) }
+            }
+        }
+        await waitUntil("the selected layout appears", file: file, line: line) {
+            segment.isSelected && target.exists
+        }
+    }
+
     func testMissingCoversKeepTheirStatusAndRecoverOnIPad() async throws {
         guard UIDevice.current.userInterfaceIdiom == .pad else { throw XCTSkip("The overview grid needs an iPad.") }
         let run = UUID().uuidString
         try await launchSheaf(extraArguments: ["-SheafMissingCovers", run, "-sheafSort", "title"])
         let grid = app.descendants(matching: .any)["covers.grid"].firstMatch
         await tap(libraryBranch, "Library")
-        let layout = app.segmentedControls["overview.layout"].firstMatch
-        await waitUntil("the layout switch") { layout.exists }
-        // The sidebar closing can move the toolbar during the first tap. Wait for
-        // the target segment to settle and confirm the actual layout each time.
-        func selectLayout(_ index: Int, showing target: XCUIElement) async {
-            let segment = layout.buttons.element(boundBy: index)
-            await waitUntil("the layout control is ready") { segment.exists && segment.isHittable }
-            if !segment.isSelected {
-                segment.tap()
-                if !target.waitForExistence(timeout: 3), !segment.isSelected {
-                    segment.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                }
-            }
-            await waitUntil("the selected layout appears") { segment.isSelected && target.exists }
-        }
         await selectLayout(0, showing: grid)
         await waitUntil("the library grid") { grid.exists && grid.isHittable }
         let remembered = app.buttons["covers.document.Garden Notes.pdf"].firstMatch
@@ -603,19 +628,6 @@ import UIKit
 
         // Choosing Library again closes the sidebar, and Library's PDFs fill the window.
         await tap(library, "Library")
-        let layout = app.segmentedControls["overview.layout"].firstMatch
-        await waitUntil("the layout switch") { layout.exists }
-        func selectLayout(_ index: Int, showing target: XCUIElement) async {
-            let segment = layout.buttons.element(boundBy: index)
-            await waitUntil("the layout control is ready") { segment.exists && segment.isHittable }
-            if !segment.isSelected {
-                segment.tap()
-                if !target.waitForExistence(timeout: 3), !segment.isSelected {
-                    segment.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5)).tap()
-                }
-            }
-            await waitUntil("the selected layout appears") { segment.isSelected && target.exists }
-        }
         let grid = app.descendants(matching: .any)["covers.grid"].firstMatch
         await selectLayout(0, showing: grid)
         let cover = app.buttons["covers.document.Unreadable.pdf"].firstMatch
