@@ -1,0 +1,8 @@
+// Copy this file to Config/Local.xcconfig and replace both values.
+// The iOS app and its .Share extension must belong to the same App Group.
+DEVELOPMENT_TEAM = YOURTEAMID
+SHEAF_BUNDLE_ID = com.example.YourSheaf
+
+// By default the group is group.$(SHEAF_BUNDLE_ID).
+// Uncomment to use a different registered group.
+// SHEAF_APP_GROUP = group.com.example.YourSheaf

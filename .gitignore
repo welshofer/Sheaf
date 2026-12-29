@@ -1,0 +1,25 @@
+.DS_Store
+.build/
+.swiftpm/
+DerivedData/
+*.xcuserstate
+xcuserdata/
+*.ipa
+*.dSYM/
+__pycache__/
+
+# Developer signing and local build artifacts
+/Config/Local.xcconfig
+*.mobileprovision
+*.provisionprofile
+*.p8
+*.p12
+*.pem
+*.key
+*.cer
+*.certSigningRequest
+*.keychain-db
+*.xcarchive/
+*.xcresult/
+.env
+.env.*
