@@ -131,13 +131,18 @@ public struct PDFLibraryPlan: Equatable, Sendable {
     /// read, they decide.
     public static func make(known: [KnownPDF], observed: [PDFFileObservation], scanIsComplete: Bool) -> Self {
         var plan = Self()
-        let knownByPath = Dictionary(known.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-        var seenPaths = Set<String>()
+        // Keep only indices in the lookup. Removing each matched path leaves
+        // just the absent entries, without a second set of every path.
+        var unmatched = Dictionary(known.indices.lazy.map { (known[$0].relativePath, $0) },
+                                   uniquingKeysWith: { first, _ in first })
+        var previousPath: String?
         var unplaced: [PDFFileObservation] = []
 
         for file in observed.sorted(by: { $0.relativePath < $1.relativePath }) {
-            guard seenPaths.insert(file.relativePath).inserted else { continue }
-            guard let entry = knownByPath[file.relativePath] else { unplaced.append(file); continue }
+            guard previousPath != file.relativePath else { continue }
+            previousPath = file.relativePath
+            guard let index = unmatched.removeValue(forKey: file.relativePath) else { unplaced.append(file); continue }
+            let entry = known[index]
             if let digest = file.sha256, digest != entry.sha256 {
                 plan.revised.append(.init(id: entry.id, file: file))
             } else {
@@ -145,12 +150,17 @@ public struct PDFLibraryPlan: Equatable, Sendable {
             }
         }
 
-        var absentByDigest: [String: [KnownPDF]] = [:]
+        if unplaced.isEmpty {
+            if scanIsComplete {
+                plan.missing = unmatched.values.sorted { known[$0].relativePath < known[$1].relativePath }.map { known[$0].id }
+            }
+            return plan
+        }
+        var absentByDigest: [String: [Int]] = [:]
         // Put the earliest path last in each group. Consuming a match then
         // removes one element without copying every remaining duplicate.
-        let absent = knownByPath.values.filter { !seenPaths.contains($0.relativePath) }
-        for entry in absent.sorted(by: { $0.relativePath > $1.relativePath }) {
-            absentByDigest[entry.sha256, default: []].append(entry)
+        for index in unmatched.values.sorted(by: { known[$0].relativePath > known[$1].relativePath }) {
+            absentByDigest[known[index].sha256, default: []].append(index)
         }
         // The sizes of new paths whose contents could not be read. Zero is left out: a scan
         // records zero for a file whose size it does not know, such as an older system's
@@ -164,12 +174,12 @@ public struct PDFLibraryPlan: Equatable, Sendable {
                 if file.byteCount > 0 { unreadSizes.insert(file.byteCount) }
                 continue
             }
-            guard let id = absentByDigest[digest]?.last?.id else {
+            guard let index = absentByDigest[digest]?.last else {
                 plan.added.append(file); continue
             }
             guard scanIsComplete else { plan.waiting.append(file.relativePath); continue }
             absentByDigest[digest]?.removeLast()
-            plan.moved.append(.init(id: id, file: file))
+            plan.moved.append(.init(id: known[index].id, file: file))
         }
 
         if scanIsComplete {
@@ -177,8 +187,8 @@ public struct PDFLibraryPlan: Equatable, Sendable {
             // new name. It is left undecided until the file is read: then its contents move
             // the entry, or the entry is missing.
             plan.missing = absentByDigest.values.flatMap { $0 }
-                .filter { !unreadSizes.contains($0.byteCount) }
-                .sorted { $0.relativePath < $1.relativePath }.map(\.id)
+                .filter { !unreadSizes.contains(known[$0].byteCount) }
+                .sorted { known[$0].relativePath < known[$1].relativePath }.map { known[$0].id }
         }
         return plan
     }

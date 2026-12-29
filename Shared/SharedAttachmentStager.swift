@@ -66,7 +66,11 @@ enum SharedAttachmentStager {
         if policy == .sheaf {
             representations = sheafRepresentations(provider, hasFileURL: hasFileURL, hasWebURL: hasWebURL, textType: textType)
         }
-        let allowedTypes: [UTType] = policy == .sheaf ? [.pdf, .image] : [.pdf, .image, .movie, .plainText]
+        // A provider may expose a preview via its file URL even when it
+        // advertises a PDF. A fallback must still deliver the chosen format.
+        let allowedTypes: [UTType]
+        if policy == .sheaf { allowedTypes = fileTypes.contains(.pdf) ? [.pdf] : [.pdf, .image] }
+        else { allowedTypes = [.pdf, .image, .movie, .plainText] }
         guard !representations.isEmpty else { throw StageError.unsupported }
 
         var lastError: Error = StageError.unsupported
@@ -105,12 +109,13 @@ enum SharedAttachmentStager {
                             }
                         }
                     case .linkProbe(let type):
-                        // Writes nothing. Text that is a web address means the
-                        // image beside it is that link's preview, not an original.
-                        return provider.loadDataRepresentation(forTypeIdentifier: type.identifier) { data, error in
+                        // A caption may be arbitrarily large. Ask for a file so
+                        // the size check happens before bringing text into memory.
+                        return provider.loadFileRepresentation(forTypeIdentifier: type.identifier) { url, error in
                             operation.receive {
                                 if let error { throw StageError.provider(error.localizedDescription) }
-                                if let data, data.count <= 65_536, let text = decodeText(data), WebAddress.parse(text) != nil {
+                                if let url, let data = try? IntakeValidation.readData(url, maximumBytes: 65_536),
+                                   let text = decodeText(data), WebAddress.parse(text) != nil {
                                     throw LinkPreview()
                                 }
                                 throw StageError.unsupported
@@ -147,12 +152,15 @@ enum SharedAttachmentStager {
                 return filename
             } catch {
                 try Task.checkCancellation()
-                lastError = error
                 // Local storage/size failures must never silently save a smaller
                 // alternative in place of the original the user selected.
                 switch error {
                 case is LinkPreview: throw StageError.unsupported
-                case StageError.unsupported, StageError.provider, ProviderOperation<String>.ProviderError.timedOut: continue
+                case StageError.unsupported: continue
+                case StageError.provider, ProviderOperation<String>.ProviderError.timedOut:
+                    // An unsupported fallback must not hide a retryable failure.
+                    lastError = error
+                    continue
                 default: throw error
                 }
             }
@@ -306,13 +314,19 @@ enum SharedAttachmentStager {
     private static func copyFile(_ url: URL, index: Int, folder: URL, allowedTypes: [UTType], fallbackExtension: String? = nil,
                                  remainingBytes: Int64, checkCancellation: () throws -> Void,
                                  progress: (FileCopyProgress) -> Void) throws -> String {
+        guard url.isFileURL else { throw StageError.unsupported }
         let values = try url.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
         guard values.isRegularFile == true else { throw StageError.unsupported }
         let ext = url.pathExtension.isEmpty ? (fallbackExtension ?? "") : url.pathExtension
         guard let type = UTType(filenameExtension: ext), allowedTypes.contains(where: { type.conforms(to: $0) }) else {
             throw StageError.unsupported
         }
-        let maximumBytes = DocumentLimits.maximumBytes(for: type.conforms(to: .pdf) ? .pdf : (type.conforms(to: .movie) ? .video : .text))
+        let kind: DocumentKind
+        if type.conforms(to: .pdf) { kind = .pdf }
+        else if type.conforms(to: .movie) { kind = .video }
+        else if type.conforms(to: .image) { kind = .image }
+        else { kind = .text }
+        let maximumBytes = DocumentLimits.maximumBytes(for: kind)
         guard Int64(values.fileSize ?? 0) <= maximumBytes else { throw StageError.tooLarge }
         guard Int64(values.fileSize ?? 0) <= remainingBytes else { throw IntakeEnvelope.IntakeError.batchTooLarge }
         let stem = url.deletingPathExtension().lastPathComponent.replacingOccurrences(of: "/", with: "-")

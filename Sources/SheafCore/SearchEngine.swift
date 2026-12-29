@@ -49,12 +49,20 @@ public struct SearchQuery: Sendable {
     }
 
     public func matchesMetadata(_ document: SearchDocument) -> Bool {
-        guard validationMessage == nil,
-              capturedFrom.map({ document.capturedAt >= $0 }) ?? true,
-              capturedBefore.map({ document.capturedAt < $0 }) ?? true else { return false }
-        let labels = (document.tags + document.automaticTags).map(SearchEngine.normalize)
-        return tags.allSatisfy { labels.contains($0) } &&
+        guard matchesKindAndDate(document) else { return false }
+        guard !tags.isEmpty else { return true }
+        return matchesTags(document.tags.map(SearchEngine.normalize), document.automaticTags.map(SearchEngine.normalize))
+    }
+
+    fileprivate func matchesKindAndDate(_ document: SearchDocument) -> Bool {
+        validationMessage == nil &&
+            (capturedFrom.map { document.capturedAt >= $0 } ?? true) &&
+            (capturedBefore.map { document.capturedAt < $0 } ?? true) &&
             (types.isEmpty || types.contains(document.kind.rawValue) || types.contains(SearchEngine.normalize(document.kind.label)))
+    }
+
+    fileprivate func matchesTags(_ personal: [String], _ automatic: [String]) -> Bool {
+        tags.allSatisfy { personal.contains($0) || automatic.contains($0) }
     }
 
     public static func dateToken(_ date: Date, timeZone: TimeZone = .current) -> String {
@@ -207,29 +215,54 @@ public enum SearchEngine {
     public static func search(_ query: String, in documents: [SearchDocument], timeZone: TimeZone = .current) -> [SearchHit] {
         guard !Task.isCancelled else { return [] }
         let parsed = SearchQuery(query, timeZone: timeZone)
+        let distinct = Set(parsed.terms)
+        return search(parsed, in: documents, firstPages: { document in
+            var remaining = distinct
+            var matches: [String: (number: Int, source: String)] = [:]
+            // Do not decode encoded pages for a metadata-only query. Hold at most
+            // one normalized page at a time, stopping as soon as all terms match.
+            guard !remaining.isEmpty else { return matches }
+            for page in document.pages {
+                guard !Task.isCancelled else { break }
+                let normalized = normalize(page.text)
+                for term in remaining where normalized.contains(term) {
+                    matches[term] = (page.number, page.text)
+                    remaining.remove(term)
+                }
+                if remaining.isEmpty { break }
+            }
+            return matches
+        }, pageText: { $0 })
+    }
+
+    /// Each normalized term maps to its first verified whole-letter match.
+    /// An index can keep only references until a hit needs its original excerpt.
+    public static func search<Source: Sendable>(
+        _ parsed: SearchQuery, in documents: [SearchDocument],
+        firstPages: (SearchDocument) -> [String: (number: Int, source: Source)],
+        pageText: (Source) throws -> String
+    ) rethrows -> [SearchHit] {
         guard parsed.validationMessage == nil else { return [] }
         let tags = parsed.tags, terms = parsed.terms
+        let needsTags = !tags.isEmpty || !terms.isEmpty
 
-        let ranked: [(SearchHit, Date)] = documents.compactMap { document in
-            guard !Task.isCancelled, parsed.matchesMetadata(document) else { return nil }
-            let normalizedTags = document.tags.map(normalize)
-            let automaticTags = document.automaticTags.map(normalize)
+        let ranked: [(SearchHit, Date)] = try documents.compactMap { document in
+            guard !Task.isCancelled, parsed.matchesKindAndDate(document) else { return nil }
+            let normalizedTags = needsTags ? document.tags.map(normalize) : []
+            let automaticTags = needsTags ? document.automaticTags.map(normalize) : []
+            guard parsed.matchesTags(normalizedTags, automaticTags) else { return nil }
 
             // Browsing and tag/type filters must never decode or normalize document bodies.
             let title = terms.isEmpty ? "" : normalize(document.title)
             let context = terms.isEmpty ? "" : normalize(document.context)
             let filename = terms.isEmpty ? "" : normalize(document.originalFilename)
             let sourceURL = terms.isEmpty ? "" : normalize(document.sourceURL?.removingPercentEncoding ?? document.sourceURL ?? "")
-            var pages: [(Int, String, String)] = []
-            if !terms.isEmpty {
-                for page in document.pages {
-                    guard !Task.isCancelled else { return nil }
-                    pages.append((page.number, normalize(page.text), page.text))
-                }
-            }
+            let pages = terms.isEmpty ? [:] : firstPages(document)
             var score = 0
             var reasons = Set<String>()
             var matchingPage: Int?
+            var pageExcerpt: (source: Source, term: String)?
+            var noteTerm: String?
             // The notes and a suggested keyword's passage are cut to 220 characters where they are
             // taken. An excerpt cut around a match already ends with a whole word and its ellipsis,
             // which a second cut would take off.
@@ -246,7 +279,7 @@ public enum SearchEngine {
                 if context.contains(term) {
                     score += 9
                     reasons.insert("your context")
-                    excerpt = snippet(document.context, around: term)
+                    noteTerm = term
                     found = true
                 }
                 if filename.contains(term) {
@@ -272,18 +305,16 @@ public enum SearchEngine {
                         normalize($0.term).contains(term) || normalize($0.label).contains(term)
                     }) {
                         matchingPage = evidence.pageNumber
-                        if !reasons.contains("your context") { excerpt = String(evidence.snippet.prefix(220)) }
+                        if noteTerm == nil { excerpt = String(evidence.snippet.prefix(220)) }
                     }
                     found = true
                 }
-                if let page = pages.first(where: { $0.1.contains(term) }) {
+                if let page = pages[term] {
                     score += 3
                     reasons.insert("document text")
                     if matchingPage == nil {
-                        matchingPage = page.0
-                        if !reasons.contains("your context") {
-                            excerpt = snippet(page.2, around: term)
-                        }
+                        matchingPage = page.number
+                        pageExcerpt = (page.source, term)
                     }
                     found = true
                 }
@@ -291,9 +322,16 @@ public enum SearchEngine {
                 guard found else { return nil }
             }
 
+            // A note on any term wins over page text. Wait until every term
+            // matched before loading a page or constructing either snippet.
+            if let noteTerm {
+                excerpt = snippet(document.context, around: noteTerm)
+            } else if let pageExcerpt {
+                excerpt = snippet(try pageText(pageExcerpt.source), around: pageExcerpt.term)
+            }
             if tags.contains(where: { normalizedTags.contains($0) }) { reasons.insert("tags") }
             if tags.contains(where: { automaticTags.contains($0) && !normalizedTags.contains($0) }) { reasons.insert("automatic tags") }
-            if matchingPage == nil, let evidence = document.automaticTagEvidence.first(where: {
+            if !tags.isEmpty, matchingPage == nil, let evidence = document.automaticTagEvidence.first(where: {
                 tags.contains(normalize($0.term)) || tags.contains(normalize($0.label))
             }) { matchingPage = evidence.pageNumber; if excerpt.isEmpty { excerpt = String(evidence.snippet.prefix(220)) } }
             let reason = reasons.isEmpty ? document.kind.label : "Matched " + reasons.sorted().joined(separator: ", ")
@@ -329,14 +367,12 @@ public enum SearchEngine {
     /// allocated per token during indexing and per page during search.
     public static let posixLocale = Locale(identifier: "en_US_POSIX")
 
-    // NSRegularExpression is documented as thread-safe and is never mutated after
-    // construction; it is not declared Sendable, so the cached instance opts out.
     // A phrase is closed only by a quote of its opener's kind: straight, curly (U+201C, U+201D,
     // U+201E) or angle (U+00AB, U+00BB). A quote of another kind inside it, such as one copied
     // from the page, stays in the phrase. A phrase that no quote of its kind follows runs to the
     // end of the query, so a phrase being typed is searched before its closing quote is typed.
     // Groups 2 to 4 hold the phrase, one group for each kind.
-    nonisolated(unsafe) private static let queryTokenRegex: NSRegularExpression? =
+    private static let queryTokenRegex: NSRegularExpression? =
         try? NSRegularExpression(pattern: #"(#?)(?:"([^"]+)(?:"|\z)|[\u201C\u201D\u201E]([^\u201C\u201D\u201E]+)(?:[\u201C\u201D]|\z)|[\u00AB\u00BB]([^\u00AB\u00BB]+)(?:[\u00AB\u00BB]|\z))|(\S+)"#)
 
     /// The quotes that open and close a phrase, as `queryTokenRegex` reads them.

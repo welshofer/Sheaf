@@ -195,6 +195,89 @@ enum ShareIntakeChecks {
         try await verifyOversizedShare(root: root)
         try await verifyNothingKeptReason(root: root)
         try await verifyNamesTheManifestAccepts(root: root)
+        try await verifyInboxBoundaries(root: root)
+        try verifyUnstableCopy(root: root)
+    }
+
+    private static func verifyUnstableCopy(root: URL) throws {
+        let source = root.appendingPathComponent("Growing.pdf")
+        let partial = root.appendingPathComponent("Partial.pdf")
+        let short = root.appendingPathComponent("Short.pdf")
+        let original = Data("Synthetic first part".utf8)
+        try original.write(to: source)
+        let writer = try FileHandle(forWritingTo: source)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        do {
+            _ = try VerifiedFileCopy.copy(from: source, to: partial, maximumBytes: 1_024,
+                write: { output, data in
+                    try output.write(contentsOf: data)
+                    if data == original { try writer.write(contentsOf: Data("Unexpected additional bytes".utf8)) }
+                })
+            throw Failure(message: "A changing source was reported as copied")
+        } catch VerifiedFileCopy.CopyError.sourceChanged {}
+        try require(try Data(contentsOf: partial) == original, "The copy grew beyond its initial space budget")
+        do {
+            _ = try VerifiedFileCopy.copy(from: source, to: short, maximumBytes: 1_024, write: { _, _ in })
+            throw Failure(message: "A short write was reported as a complete attachment")
+        } catch let error as POSIXError where error.code == .EIO {}
+        print("PASS: attachment copies stop at the initial size and reject source growth and short writes")
+    }
+
+    private static func verifyInboxBoundaries(root: URL) async throws {
+        let files = FileManager.default
+        let inbox = root.appendingPathComponent("PrivateInbox", isDirectory: true)
+        let queue = IntakeQueue(root: inbox)
+        let id = UUID()
+        let first = try IntakeValidation.createStagingDirectory(in: inbox, id: id)
+        let scan = root.appendingPathComponent("Finished.pdf")
+        let original = Data("%PDF-1.4\n% Synthetic scan\n%%EOF\n".utf8)
+        try original.write(to: scan)
+        try original.write(to: first.appendingPathComponent("0-Existing.pdf"))
+        do {
+            _ = try IntakeValidation.createStagingDirectory(in: inbox, id: id)
+            throw Failure(message: "A second writer took ownership of an existing staging folder")
+        } catch CocoaError.fileWriteFileExists {}
+
+        // Reading from partway through a regular file simulates an incomplete read.
+        // This must propagate as a retryable I/O error, not invalid metadata.
+        let handle = try FileHandle(forReadingFrom: scan)
+        defer { try? handle.close() }
+        try handle.seek(toOffset: 1)
+        do {
+            _ = try IntakeValidation.readData(from: handle, maximumBytes: original.count)
+            throw Failure(message: "A partial manifest reached the decoder")
+        } catch let error as POSIXError where error.code == .EIO {}
+        try require(try IntakeValidation.readData(scan, maximumBytes: original.count) == original,
+                    "Retrying a complete read at the exact limit changed its bytes")
+
+        let directory = root.appendingPathComponent("NotAScan.pdf", isDirectory: true)
+        try files.createDirectory(at: directory, withIntermediateDirectories: false)
+        do {
+            _ = try await queue.enqueue(file: directory, name: "Scan")
+            throw Failure(message: "An intake copy accepted a directory as a scan")
+        } catch IntakeValidation.ValidationError.unsafeFile {}
+        let batch = try await queue.enqueue(file: scan, name: "Scan")
+        let saved = root.appendingPathComponent("SavedInbox", isDirectory: true)
+        try files.moveItem(at: inbox, to: saved)
+        try files.createSymbolicLink(at: inbox, withDestinationURL: saved)
+        do {
+            _ = try await queue.batchForImport(batch)
+            throw Failure(message: "A batch was read or quarantined through a redirected inbox")
+        } catch IntakeValidation.ValidationError.unsafeFile {}
+        do {
+            try await queue.acknowledge(batch)
+            throw Failure(message: "A batch was removed through a redirected inbox")
+        } catch IntakeValidation.ValidationError.unsafeFile {}
+        do {
+            _ = try IntakeValidation.createStagingDirectory(in: inbox, id: UUID())
+            throw Failure(message: "The share extension staged through a redirected inbox")
+        } catch IntakeValidation.ValidationError.unsafeFile {}
+        try require(try Set(files.contentsOfDirectory(atPath: saved.path)) == [first.lastPathComponent, batch.lastPathComponent]
+                    && Data(contentsOf: saved.appendingPathComponent(first.lastPathComponent + "/0-Existing.pdf")) == original
+                    && Data(contentsOf: saved.appendingPathComponent(batch.lastPathComponent + "/0-Scan.pdf")) == original,
+                    "Failed staging, validation or acknowledgement changed an existing share")
+        print("PASS: exclusive intake staging, retryable partial reads, regular scans and redirected inbox refusal")
     }
 
     /// Each staged PDF is named so its manifest accepts it, and the whole share
@@ -440,6 +523,19 @@ enum ShareIntakeChecks {
         let photoResult = try await stage(photo)
         try require(UTType(filenameExtension: photoResult.pathExtension)?.conforms(to: .image) == true
                     && Data(contentsOf: photoResult) == photoBytes, "A shared photo with a caption was not staged as the image")
+        // Truncating an oversized caption to the probe limit would mistake its
+        // URL prefix for the entire text and discard the image as a preview.
+        let caption = root.appendingPathComponent("LargeCaption.txt")
+        try Data((address + String(repeating: " ", count: 65_536) + "more text").utf8).write(to: caption)
+        let captioned = dataProvider([(.png, photoBytes)])
+        captioned.registerFileRepresentation(forTypeIdentifier: UTType.plainText.identifier, fileOptions: [],
+                                            visibility: .all) { completion in
+            completion(caption, false, nil)
+            return Progress(totalUnitCount: 1)
+        }
+        let captionedResult = try await stage(captioned)
+        try require(try Data(contentsOf: captionedResult) == photoBytes,
+                    "A caption larger than the probe limit hid the original image")
 
         let movieLoaded = Mutex(false)
         try await refused(NSItemProvider(object: URL(string: address)! as NSURL), "A link-only share was staged under Sheaf")
@@ -474,6 +570,18 @@ enum ShareIntakeChecks {
         try Data("Synthetic movie".utf8).write(to: movieFile)
         try await refused(NSItemProvider(object: movieFile as NSURL), "A movie file URL was staged under Sheaf")
 
+        let previewFile = sources.appendingPathComponent("Preview.png")
+        try photoBytes.write(to: previewFile)
+        let unavailablePDF = NSItemProvider(object: previewFile as NSURL)
+        unavailablePDF.registerDataRepresentation(forTypeIdentifier: UTType.pdf.identifier, visibility: .all) { completion in
+            completion(nil, NSError(domain: NSItemProvider.errorDomain, code: -1000))
+            return Progress(totalUnitCount: 1)
+        }
+        do {
+            _ = try await stage(unavailablePDF)
+            throw Failure(message: "A failed PDF was replaced by its image preview from a file URL")
+        } catch SharedAttachmentStager.StageError.provider {}
+
         let pdfFile = sources.appendingPathComponent("Synthetic Report.pdf")
         try pdfBytes.write(to: pdfFile)
         let filePDFs: [(String, NSItemProvider?)] = [
@@ -489,7 +597,7 @@ enum ShareIntakeChecks {
         }
 
         let names = try FileManager.default.contentsOfDirectory(atPath: folder.path)
-        try require(names.count == 5 && names.allSatisfy({ name in
+        try require(names.count == 6 && names.allSatisfy({ name in
             let ext = (name as NSString).pathExtension
             return UTType(filenameExtension: ext).map { $0.conforms(to: .pdf) || $0.conforms(to: .image) } == true
         }), "Share to Sheaf left a link, text, movie or unpublished staging behind: \(names.sorted())")

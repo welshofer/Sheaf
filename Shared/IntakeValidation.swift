@@ -10,8 +10,21 @@ enum IntakeValidation {
     }
 
     static func requireDirectory(_ url: URL) throws {
-        let values = try url.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-        guard values.isDirectory == true, values.isSymbolicLink != true else { throw ValidationError.unsafeFile }
+        // URLs returned from enumeration can carry cached resource values.
+        // Check the current directory entry itself, without following a link.
+        guard url.isFileURL else { throw ValidationError.unsafeFile }
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { throw pathError(errno) }
+        guard info.st_mode & S_IFMT == S_IFDIR else { throw ValidationError.unsafeFile }
+    }
+
+    /// Only the caller that creates a new staging directory owns its cleanup.
+    static func createStagingDirectory(in inbox: URL, id: UUID) throws -> URL {
+        try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        try requireDirectory(inbox)
+        let staging = inbox.appendingPathComponent("." + id.uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
+        return staging
     }
 
     /// Bound bytes before decoding; inspect an opened no-follow descriptor so a
@@ -25,25 +38,35 @@ enum IntakeValidation {
     /// The caller can open relative to an already verified directory. It
     /// owns the handle and closes it after this read.
     static func readData(from handle: FileHandle, maximumBytes: Int) throws -> Data {
-        guard try regularFileSize(of: handle) <= maximumBytes else { throw ValidationError.manifestTooLarge }
-        let data = try handle.read(upToCount: maximumBytes + 1) ?? Data()
-        guard data.count <= maximumBytes else { throw ValidationError.manifestTooLarge }
+        let expected = try regularFileSize(of: handle)
+        guard expected <= maximumBytes else { throw ValidationError.manifestTooLarge }
+        let data = try handle.read(upToCount: Int(expected)) ?? Data()
+        // A short or changing read is retryable. Never decode a partial receipt
+        // or quarantine a share on the strength of a truncated manifest.
+        guard data.count == expected, try regularFileSize(of: handle) == expected else { throw POSIXError(.EIO) }
         return data
     }
 
-    private static func openWithoutFollowingLinks(_ url: URL) throws -> FileHandle {
-        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
-        guard fd >= 0 else {
-            if errno == EACCES || errno == EPERM { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EACCES) }
-            throw ValidationError.unsafeFile
+    // Only structural problems justify quarantine. In particular a temporary
+    // lack of file descriptors, an I/O error or locked files must allow retry.
+    private static func pathError(_ code: Int32) -> Error {
+        switch code {
+        case ENOENT, ENOTDIR, ELOOP, ENXIO: ValidationError.unsafeFile
+        default: POSIXError(POSIXErrorCode(rawValue: code) ?? .EIO)
         }
+    }
+
+    private static func openWithoutFollowingLinks(_ url: URL) throws -> FileHandle {
+        guard url.isFileURL else { throw ValidationError.unsafeFile }
+        let fd = Darwin.open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { throw pathError(errno) }
         return FileHandle(fileDescriptor: fd, closeOnDealloc: true)
     }
 
     private static func regularFileSize(of handle: FileHandle) throws -> Int64 {
         var values = stat()
-        guard fstat(handle.fileDescriptor, &values) == 0,
-              values.st_mode & S_IFMT == S_IFREG, values.st_size >= 0 else { throw ValidationError.unsafeFile }
+        guard fstat(handle.fileDescriptor, &values) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard values.st_mode & S_IFMT == S_IFREG, values.st_size >= 0 else { throw ValidationError.unsafeFile }
         return values.st_size
     }
 
@@ -56,6 +79,10 @@ enum IntakeValidation {
         else if type?.conforms(to: .image) == true { kind = .image }
         else if type?.conforms(to: .plainText) == true || url.pathExtension.lowercased() == "md" { kind = .text }
         else { throw ValidationError.unsupportedAttachment }
+        return try attachmentSize(url, as: kind)
+    }
+
+    static func attachmentSize(_ url: URL, as kind: DocumentKind) throws -> Int64 {
         let handle = try openWithoutFollowingLinks(url)
         defer { try? handle.close() }
         let bytes = try regularFileSize(of: handle)

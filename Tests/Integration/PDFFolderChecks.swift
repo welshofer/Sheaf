@@ -40,6 +40,7 @@ enum PDFFolderChecks {
         try await unreadableRootKeepsItsLibrary(root.appendingPathComponent("LostFolderAccess"))
         try await folderStateStaysInItsLibrary(root.appendingPathComponent("OriginalSupport"))
         try await scanRejectsChangedSubfolders(root.appendingPathComponent("MovedSubfolders"))
+        try await scanDefersMissingWhenAnEarlierListingChanges(root.appendingPathComponent("ChangedListing"))
         try await readingRejectsLinkedParents(root.appendingPathComponent("LinkedParents"))
         try await readerRequiresCurrentContents(root.appendingPathComponent("ReadyForReading"))
         try await colonInSuggestedNameBecomesPeriod(root.appendingPathComponent("FolderColon"))
@@ -90,6 +91,7 @@ enum PDFFolderChecks {
         try await dragKeepsOriginalPDF(root.appendingPathComponent("Drag"))
         #endif
         try await fileQuestionsKeepTheirTargets(root.appendingPathComponent("FileQuestions"))
+        try await unscannedEditsCancelFileActions(root.appendingPathComponent("UnscannedEdits"))
         try await replacementDirectoryIsNotTheChosenFolder(root.appendingPathComponent("ChangedDirectory"))
         try await queuedFileChangesStayInTheirFolder(root.appendingPathComponent("QueuedChanges"))
         try await fileUndoStaysWithItsFolder(root.appendingPathComponent("FolderUndo"))
@@ -302,6 +304,73 @@ enum PDFFolderChecks {
         try require(try Data(contentsOf: b.appendingPathComponent("Current.pdf")) == Data("replacement".utf8) &&
                     manager.contentsOfDirectory(atPath: trash.path) == ["One.pdf"], "An unconfirmed file changed")
         print("PASS: Rename and Trash questions keep the original selection, path and revision across windows and batch steps")
+    }
+
+    private static func unscannedEditsCancelFileActions(_ area: URL) async throws {
+        let files = area.appendingPathComponent("Files"), paper = files.appendingPathComponent("Paper.pdf")
+        let trash = area.appendingPathComponent("Test Trash"), manager = FileManager.default
+        try manager.createDirectory(at: trash, withIntermediateDirectories: true)
+        try write("edition A", to: paper)
+        let date = Date(timeIntervalSince1970: 1_700_000_000)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: paper.path)
+        let log = HashLog()
+        var services = PDFFolderFileServices.system
+        services.sha256 = { url in
+            log.note(url)
+            return try PDFFolderFileServices.system.sha256(url)
+        }
+        services.trash = { url in
+            let target = trash.appendingPathComponent(url.lastPathComponent)
+            try FileManager.default.moveItem(at: url, to: target)
+            return target
+        }
+        let store = try PDFLibraryStore(storageDirectory: area.appendingPathComponent("Library"), fileServices: services)
+        try require(await store.connectFolder(files), "Could not scan file action fixture")
+        guard let record = store.documents.first else { throw Failure(description: "Missing file action fixture") }
+        let target = store.fileActionTargets(for: [record])[0]
+        try Data("edition B".utf8).write(to: paper, options: .atomic)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: paper.path)
+        try require(!(await store.renameFile(target, to: "Wrong", undoManager: nil)) &&
+                    store.errorMessage == PDFFolder.FolderError.staleFileAction.localizedDescription,
+                    "Rename acted on a replacement before the next scan")
+        try require(await store.moveFilesToTrash([target], undoManager: nil).isEmpty &&
+                    !record.isMissing && !record.isHidden && record.relativePath == "Paper.pdf" &&
+                    (try manager.contentsOfDirectory(atPath: trash.path)).isEmpty &&
+                    (try Data(contentsOf: paper)) == Data("edition B".utf8),
+                    "Trash acted on a replacement before the next scan")
+        await store.scanFolder()
+        let fresh = store.fileActionTargets(for: [record])[0]
+        try require(await store.renameFile(fresh, to: "Current", undoManager: nil) && log.count { _ in true } == 2,
+                    "A newly confirmed rename failed or re-read an unchanged file")
+        // Immediately after a rename the new name has no saved proof.
+        let renamed = store.fileActionTargets(for: [record])[0]
+        let current = files.appendingPathComponent("Current.pdf")
+        try Data("edition C".utf8).write(to: current, options: .atomic)
+        try manager.setAttributes([.modificationDate: date], ofItemAtPath: current.path)
+        try require(await store.moveFilesToTrash([renamed], undoManager: nil).isEmpty &&
+                    (try Data(contentsOf: current)) == Data("edition C".utf8) && !record.isMissing,
+                    "A file without a warm proof changed before Trash")
+        await store.scanFolder()
+        let undo = UndoManager()
+        store.errorMessage = nil
+        try require(await store.renameFile(of: record, to: "Again", undoManager: undo), "Confirmed rename failed")
+        undo.undo()
+        try await waitForUndo { record.relativePath == "Current.pdf" || store.errorMessage != nil }
+        try require(await store.renameFile(of: record, to: "Restored"), "Rename after Undo required a rescan")
+        undo.removeAllActions()
+        try require(await store.moveFileToTrash(record, undoManager: undo), "Trash after rename required a rescan")
+        undo.undo()
+        try await waitForUndo { !record.isMissing || store.errorMessage != nil }
+        try require(await store.moveFileToTrash(record, undoManager: undo), "Trash after Restore required a rescan")
+        let marker = files.appendingPathComponent(".Restored.pdf.icloud")
+        try write("reserved", to: marker)
+        store.errorMessage = nil
+        undo.undo()
+        try await waitForUndo { store.errorMessage != nil || !record.isMissing }
+        try require(record.isMissing && (try Data(contentsOf: marker)) == Data("reserved".utf8) &&
+                    (try Data(contentsOf: trash.appendingPathComponent("Restored.pdf"))) == Data("edition C".utf8),
+                    "Restore used the name held by an iCloud placeholder")
+        print("PASS: file actions reject unscanned revisions, even with a preserved date and size, and reuse current proofs")
     }
 
     private static func replacementDirectoryIsNotTheChosenFolder(_ area: URL) async throws {
@@ -600,6 +669,44 @@ enum PDFFolderChecks {
         print("PASS: a switched queued or active subfolder cannot supply children or change library records")
     }
 
+    private static func scanDefersMissingWhenAnEarlierListingChanges(_ area: URL) async throws {
+        // Directories are popped from the walk's stack in reverse name order.
+        // Move the paper after Z has been read and before A is listed.
+        let files = area.appendingPathComponent("Papers")
+        let start = files.appendingPathComponent("A/Notes.pdf")
+        let end = files.appendingPathComponent("Z/Notes.pdf")
+        let middle = files.appendingPathComponent("M/Middle.pdf")
+        try write("notes", to: start)
+        try write("first", to: middle)
+        try FileManager.default.createDirectory(at: end.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let moving = Flag()
+        var services = PDFFolderFileServices.system
+        services.sha256 = { url in
+            if moving.isSet, url.lastPathComponent == "Middle.pdf" {
+                moving.set(false)
+                try FileManager.default.moveItem(at: start, to: end)
+            }
+            return try PDFFolderFileServices.system.sha256(url)
+        }
+        let store = try PDFLibraryStore(storageDirectory: area.appendingPathComponent("Library"), fileServices: services)
+        try require(await store.connectFolder(files), "Could not choose the changed-listing fixture")
+        guard let record = store.documents.first(where: { $0.filename == "Notes.pdf" }) else {
+            throw Failure(description: "No moving record")
+        }
+        try require(store.update(record, title: "My notes", context: "Save this", tags: [], collectionIDs: []), "Edit failed")
+        try write("second edition", to: middle)
+        moving.set(true)
+        await store.scanFolder()
+        try require(!moving.isSet && !record.isMissing && record.relativePath == "A/Notes.pdf" &&
+                    store.folderIssues.map(\.message) == [PDFFolder.FolderError.scanChanged.localizedDescription],
+                    "An unstable directory listing marked a PDF missing")
+        await store.scanFolder()
+        try require(store.folderIssues.isEmpty && store.documents.count == 2 && !record.isMissing &&
+                    record.relativePath == "Z/Notes.pdf" && record.title == "My notes" && record.context == "Save this",
+                    "A stable scan failed to follow the moved PDF with its notes")
+        print("PASS: a PDF moved into a previously listed folder waits for a stable scan and retains its record")
+    }
+
     private static func queuedFileChangesStayInTheirFolder(_ area: URL) async throws {
         let a = area.appendingPathComponent("A"), b = area.appendingPathComponent("B")
         let trash = area.appendingPathComponent("Test Trash"), manager = FileManager.default
@@ -662,8 +769,12 @@ enum PDFFolderChecks {
         let delayed = PDFFolder(supportDirectory: area.appendingPathComponent("Delayed"), services: services)
         try await delayed.choose(a)
         let scan = try await delayed.scan(known: [])
+        guard let observed = scan.observations.first(where: { $0.relativePath == "One.pdf" }),
+              let digest = observed.sha256 else { throw Failure(description: "Missing file before coordination") }
+        let expected = PDFFolder.Fingerprint(relativePath: observed.relativePath, sha256: digest,
+                                             byteCount: observed.byteCount, modifiedAt: observed.modifiedAt)
         do {
-            _ = try await delayed.rename(relativePath: "One.pdf", to: "Later", folderID: scan.folderID, undo: nil)
+            _ = try await delayed.rename(expected, to: "Later", folderID: scan.folderID, undo: nil)
             throw Failure(description: "The replacement was renamed during coordination")
         } catch PDFFolder.FolderError.staleFileAction {}
         try require(try Data(contentsOf: incoming) == Data("new bytes".utf8),
@@ -1139,7 +1250,8 @@ enum PDFFolderChecks {
 
         // Even a request already handed to the folder must fail closed when the selection changes.
         let scan = try await store.folder.scan(known: [])
-        guard let ticket = try await store.folder.trash(relativePath: "Changed.pdf", folderID: scan.folderID) else {
+        guard let expected = fingerprints(store).first(where: { $0.relativePath == "Changed.pdf" }),
+              let ticket = try await store.folder.trash(expected, folderID: scan.folderID) else {
             throw Failure(description: "No proof of the trashed file")
         }
         try require(await store.connectFolder(a), "Failed to return to A")
@@ -1550,6 +1662,24 @@ enum PDFFolderChecks {
                         "Scanning altered a placeholder")
         }
         try require(try Data(contentsOf: cloud) == Data("new edition".utf8), "Scanning altered the PDF")
+        let reserved = files.appendingPathComponent(".Away.pdf.icloud")
+        try write("awaiting download", to: reserved)
+        try require(!(await store.renameFile(of: record, to: "Away")) &&
+                    store.errorMessage == PDFFolder.FolderError.nameTaken.localizedDescription,
+                    "Rename used a placeholder's filename")
+        let source = area.appendingPathComponent("Incoming.pdf")
+        try write("new original", to: source)
+        let copy = await store.addPDF(from: source, suggestedName: "Away")
+        try require(copy?.relativePath == "Away 2.pdf" && (try Data(contentsOf: reserved)) == Data("awaiting download".utf8),
+                    "A copy used a placeholder's filename")
+        let moved = area.appendingPathComponent("Moved.pdf")
+        try FileManager.default.moveItem(at: files.appendingPathComponent("Away 2.pdf"), to: moved)
+        try FileManager.default.createSymbolicLink(at: files.appendingPathComponent(".Away 2.pdf.icloud"),
+                                                   withDestinationURL: moved)
+        await store.scanFolder()
+        try require(copy?.isMissing == false && store.folderIssues.map(\.relativePath) == ["Away 2.pdf"] &&
+                    !store.waitingPaths.contains("Away 2.pdf"),
+                    "An unverified marker established a missing file or offered a download")
         print("PASS: local files take precedence over legacy markers in either order and keep their identity")
     }
 
@@ -1681,6 +1811,10 @@ enum PDFFolderChecks {
         try FileManager.default.createSymbolicLink(at: files.appendingPathComponent("Link.pdf"),
                                                    withDestinationURL: outside.appendingPathComponent("Secret.pdf"))
         try FileManager.default.createSymbolicLink(at: files.appendingPathComponent("LinkedFolder"), withDestinationURL: outside)
+        try FileManager.default.createSymbolicLink(at: files.appendingPathComponent(".Ghost.pdf.icloud"),
+                                                   withDestinationURL: outside.appendingPathComponent("Secret.pdf"))
+        try FileManager.default.createDirectory(at: files.appendingPathComponent(".Directory.pdf.icloud"),
+                                                withIntermediateDirectories: false)
         let before = try FileManager.default.subpathsOfDirectory(atPath: files.path).sorted()
 
         let store = try PDFLibraryStore(storageDirectory: area.appendingPathComponent("Library"))

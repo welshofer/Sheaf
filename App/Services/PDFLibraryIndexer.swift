@@ -49,6 +49,9 @@ final class PDFLibraryIndexer {
 
     /// Observed, so `isRunning` and `isSettled` refresh when the work ends.
     @ObservationIgnored private var task: Task<Void, Never>?
+    #if os(macOS)
+    @ObservationIgnored private var terminationObserver: NSObjectProtocol?
+    #endif
     @ObservationIgnored private var runAgain = false
     @ObservationIgnored private var organizeTask: Task<Void, Never>?
     @ObservationIgnored private var organizationGeneration = 0
@@ -69,6 +72,8 @@ final class PDFLibraryIndexer {
     /// also when a search fails while it is showing.
     @ObservationIgnored private var searchErrorCameFromSearch = false
     @ObservationIgnored private var searchCacheCheck: Task<Void, Never>?
+    /// Number of records inspected to find search updates, for the integration checks.
+    @ObservationIgnored private(set) var searchRevisionChecks = 0
     /// The saved text each PDF had when this process went on reading it, and the text saved for
     /// it since. The search cache keeps the earlier text until the whole PDF is read, and every
     /// batch only adds pages after it, so `search` goes on showing those pages meanwhile.
@@ -80,6 +85,11 @@ final class PDFLibraryIndexer {
     /// PDFs a reader shows, in the order the readers showed them, so the last was opened most
     /// recently. A PDF shown in two readers, as in two windows, is here twice. See `prefer(_:)`.
     @ObservationIgnored private var preferred: [UUID] = []
+    /// Each pass advances in library order. Keep the candidate under the
+    /// cursor until its save succeeds, including when a reader preempts it.
+    @ObservationIgnored private var readingOffset = 0
+    @ObservationIgnored private var analysisOffset = 0
+    @ObservationIgnored private(set) var queueRecordChecks = 0
     @ObservationIgnored private var needsScan = false
     @ObservationIgnored private var requestedScan = false
     /// PDFs that already asked for a scan, with the file the record named then.
@@ -188,15 +198,29 @@ final class PDFLibraryIndexer {
         store.onScan = { [weak self] in self?.folderScanned() }
         workBudget.onChange = { [weak self] in self?.start() }
         #if os(macOS)
-        NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
+        terminationObserver = NotificationCenter.default.addObserver(forName: NSApplication.willTerminateNotification, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.forgetReadingMarker() }
         }
         #endif
     }
 
+    #if os(macOS)
+    isolated deinit {
+        if let terminationObserver { NotificationCenter.default.removeObserver(terminationObserver) }
+    }
+    #endif
+
     // MARK: Control
 
     var isRunning: Bool { task != nil }
+
+    /// Discard derived snapshots without changing search coverage, saved
+    /// text, or the results a reader is currently looking at.
+    func releaseMemory() {
+        lastSearchCatalog = nil
+        lastSurvey = nil
+        Task { [searchIndex] in await searchIndex.releaseMemory() }
+    }
 
     /// What the counts below need to know of the library, from one read of each record.
     private struct Survey {
@@ -361,6 +385,7 @@ final class PDFLibraryIndexer {
             document.analysisFailedRevision = nil
         }) else { return }
         deferred.remove(document.id)
+        readingOffset = 0
         scanRequests[document.id] = nil
         forgetInterruptedReads(of: document.id)
         start()
@@ -384,6 +409,8 @@ final class PDFLibraryIndexer {
     private var canWork: Bool { !Task.isCancelled && !isPaused && workBudget.allowsHeavyWork }
 
     private func libraryChanged() {
+        readingOffset = 0
+        analysisOffset = 0
         scheduleOrganization()
         start()
     }
@@ -391,6 +418,7 @@ final class PDFLibraryIndexer {
     private func folderScanned() {
         // Every set-aside PDF is tried again after a scan; only a changed record may ask for another.
         deferred.removeAll()
+        readingOffset = 0
         requestedScan = false
         scanRequests = scanRequests.filter { id, file in store.document(id).map { ScannedFile($0) == file } == true }
         // A PDF whose file changed starts counting interrupted reads again.
@@ -461,6 +489,8 @@ final class PDFLibraryIndexer {
     // MARK: The work
 
     private func run() async {
+        readingOffset = 0
+        analysisOffset = 0
         if !checkedInterruptedRead {
             checkedInterruptedRead = true
             countInterruptedRead()
@@ -493,12 +523,13 @@ final class PDFLibraryIndexer {
             }
             guard canWork else { return }
             if let document = nextQueued() {
+                let id = document.id
                 guard await index(document) else {
                     guard await replaceDamagedText(), canWork else { return }
                     continue
                 }
                 guard canWork else { return }
-                await updateSearchIndex()
+                await updateSearchIndex(afterReading: id)
             } else if nextUnanalyzed() == nil {
                 break
             }
@@ -554,14 +585,28 @@ final class PDFLibraryIndexer {
     /// The PDF to read next: one a reader shows, as `preferredQueued` finds it, or else the first
     /// in the library's order.
     private func nextQueued() -> PDFRecord? {
-        preferredQueued() ?? store.documents.first { canReadNow($0) }
+        if let preferred = preferredQueued() { return preferred }
+        let records = store.documents
+        while readingOffset < records.count {
+            queueRecordChecks += 1
+            let document = records[readingOffset]
+            if canReadNow(document) { return document }
+            readingOffset += 1
+        }
+        return nil
     }
 
     private func nextUnanalyzed() -> PDFRecord? {
-        store.documents.first {
-            [.ready, .review].contains($0.processingState) && !$0.isHidden && $0.textRevision != nil &&
-            !$0.hasCurrentInsights && $0.analysisFailedRevision != $0.textRevision
+        let records = store.documents
+        while analysisOffset < records.count {
+            queueRecordChecks += 1
+            let document = records[analysisOffset]
+            let state = document.processingState
+            if (state == .ready || state == .review), !document.isHidden, let revision = document.textRevision,
+               !document.hasCurrentInsights, document.analysisFailedRevision != revision { return document }
+            analysisOffset += 1
         }
+        return nil
     }
 
     /// Reads one PDF's text, a few pages at a time. Returns false when all work should stop. Stops
@@ -597,8 +642,10 @@ final class PDFLibraryIndexer {
             let lease = try await store.folder.open(relativePath: path, requestingDownload: false)
             defer { withExtendedLifetime(lease) {} }
             guard owns() else { return true }
-            guard lease.byteCount == document.byteCount, lease.modifiedAt == document.fileModifiedAt,
-                  try await store.folder.contentMatches(lease, sha256: digest) else {
+            let sameFile = lease.byteCount == document.byteCount && lease.modifiedAt == document.fileModifiedAt
+            let matches = sameFile ? try await store.folder.contentMatches(lease, sha256: digest) : false
+            guard owns() else { return true }
+            guard matches else {
                 // The file is not the one the last scan identified. Let a scan identify it first.
                 requestScan()
                 return setAside("Changed in the folder. Waiting for the next scan.")
@@ -627,7 +674,9 @@ final class PDFLibraryIndexer {
                                                          indexedTextBytes: checkpoint.textBytes)
                 try Task.checkCancellation()
                 guard owns() else { return true }
-                guard await store.folder.isUnchanged(lease) else {
+                let unchanged = await store.folder.isUnchanged(lease)
+                guard owns() else { return true }
+                guard unchanged else {
                     // Pages read so far may mix two versions of the file. Start over after a scan.
                     requestScan()
                     return setAside("Changed while being read. Waiting for the next scan.", forgettingText: true)
@@ -661,7 +710,12 @@ final class PDFLibraryIndexer {
                 resumedText[id]?.latest = revision
                 clearReadingMarker()
                 forgetInterruptedReads(of: id)
-                if finished { return true }
+                if finished {
+                    // The queue cursor is at or before this PDF, even when a
+                    // reader chose a later PDF first. It now needs analysis.
+                    analysisOffset = min(analysisOffset, readingOffset)
+                    return true
+                }
                 // A PDF a reader shows goes first. This one waits for it with the pages read so far,
                 // and is read on from there when its turn comes again in this run.
                 if preferredQueued(reading: id) != nil {
@@ -750,13 +804,14 @@ final class PDFLibraryIndexer {
             guard store.isInLibrary(document), document.sha256 == digest else { return nil }
             guard document.textRevision == revision else { continue }
             if let snapshot { return snapshot }
-            store.saveProcessing(changingKeywordsOf: document) {
+            guard store.saveProcessing(changingKeywordsOf: document, {
                 document.textRevision = nil
                 document.insights = nil
                 document.processingState = .queued
                 document.processingMessage = nil
-            }
-            runAgain = true
+            }) else { throw PageTextError.unavailable }
+            readingOffset = 0
+            start()
             break
         }
         return nil
@@ -797,13 +852,17 @@ final class PDFLibraryIndexer {
         return true
     }
 
-    private func updateSearchIndex() async {
+    /// Reconcile the full cache when a run starts, after an error, or after a
+    /// rebuild. Between extractions only the PDF just read can have new pages.
+    /// Catalog edits and scans already schedule another run via start().
+    private func updateSearchIndex(afterReading id: UUID? = nil) async {
         // A long refill makes its new text searchable as it goes, at most once per interval,
         // and a refill that is paused or deferred part-way announces what it added.
         var unannounced = false
         var announced = ContinuousClock.now
         defer { if unannounced { indexedTextRevision += 1 } }
         do {
+            let incremental = id != nil && indexedRevisions != nil && !searchCacheDamaged && searchIndexError == nil
             if searchCacheDamaged {
                 // Both are set before the rebuild is tried, so one that fails is not tried again
                 // in this launch; what follows then reports whatever the cache still answers.
@@ -817,19 +876,14 @@ final class PDFLibraryIndexer {
                 searchErrorCameFromSearch = false
             }
             if indexedRevisions == nil {
-                do { indexedRevisions = try await searchIndex.revisions() }
-                catch {
-                    try Task.checkCancellation()
-                    // The index is a cache of the saved text; a damaged one is rebuilt.
-                    try await searchIndex.rebuild()
-                    indexedRevisions = [:]
-                    // A search that found the replaced cache damaged meanwhile has its answer.
-                    searchCacheDamaged = false
-                }
+                // A temporary open or read failure must leave the files intact.
+                // Only SQLite's explicit damage report schedules a rebuild below.
+                indexedRevisions = try await searchIndex.revisions()
+                searchCacheUnreadable = false
             }
             // Run even on a fresh launch with nothing left to index. Retry from
             // the same revision map after cancellation or a catalog read failure.
-            if let cached = indexedRevisions {
+            if !incremental, let cached = indexedRevisions {
                 let candidates = Set(cached.keys.filter { store.document($0) == nil })
                 if !candidates.isEmpty {
                     let removed = try await searchIndex.prune(candidates: candidates) { [weak self] in
@@ -847,15 +901,27 @@ final class PDFLibraryIndexer {
                     }
                 }
             }
-            let pending = store.documents.compactMap { document -> UUID? in
+            let records: [PDFRecord]
+            if incremental, let id {
+                guard let record = store.document(id) else { return }
+                records = [record]
+            } else {
+                records = store.documents
+            }
+            searchRevisionChecks += records.count
+            let pending = records.compactMap { document -> UUID? in
                 guard let revision = document.textRevision, indexedRevisions?[document.id] != revision else { return nil }
                 return document.id
             }
-            guard !pending.isEmpty else { return }
+            guard !pending.isEmpty else {
+                if !incremental && !searchErrorCameFromSearch { searchIndexError = nil }
+                return
+            }
             for id in pending {
-                try Task.checkCancellation()
+                guard canWork else { return }
                 guard let document = store.document(id),
                       let snapshot = try await textSnapshot(for: document) else { continue }
+                guard canWork else { return }
                 try await searchIndex.update(id: id, snapshot: snapshot)
                 // A search found the cache damaged meanwhile. Nothing more is counted as held by
                 // it, and the run that search asked for rebuilds it.
@@ -1072,9 +1138,16 @@ final class PDFLibraryIndexer {
             // meanwhile that search is incomplete.
             if case SearchIndexError.damaged = error, noteDamagedSearchCache() { start() }
             // Titles, context, and tags stay searchable without the text index.
-            return .init(hits: SearchEngine.search(query, in: metadata),
+            return .init(hits: await Self.metadataMatches(query, in: metadata),
                          pageSearchFailed: SearchEngine.needsDocumentText(query))
         }
+    }
+
+    // Losing access to the text cache must not move a library-wide search
+    // back onto the main actor.
+    @concurrent
+    private nonisolated static func metadataMatches(_ query: String, in metadata: [SearchDocument]) async -> [SearchHit] {
+        SearchEngine.search(query, in: metadata)
     }
 
     private func searchCatalog() -> SearchCatalog {

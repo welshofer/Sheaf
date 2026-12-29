@@ -29,6 +29,7 @@ enum VerifiedFileCopy {
                      progress: (FileCopyProgress) -> Void = { _ in },
                      write: (FileHandle, Data) throws -> Void = { try $0.write(contentsOf: $1) }) throws -> Result {
         try checkCancellation()
+        guard source.isFileURL, destination.isFileURL else { throw CopyError.unsupportedFile }
         // Inspect the open descriptor as well as refusing symlinks; a replaced path
         // cannot turn the staging writer into a reader of a device or named pipe.
         let descriptor = Darwin.open(source.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
@@ -51,25 +52,30 @@ enum VerifiedFileCopy {
         var count: Int64 = 0
         var lastProgress = ContinuousClock.now
         progress(.init(bytesCopied: 0, expectedBytes: expected))
-        while try autoreleasepool(invoking: {
-            try checkCancellation()
-            guard let bytes = try input.read(upToCount: chunkBytes), !bytes.isEmpty else { return false }
-            guard Int64(bytes.count) <= maximumBytes - count else { throw CopyError.tooLarge }
-            try write(output, bytes)
-            hash.update(data: bytes)
-            count += Int64(bytes.count)
-            if count == Int64(bytes.count) || lastProgress.duration(to: .now) >= .milliseconds(100) {
-                progress(.init(bytesCopied: count, expectedBytes: expected))
-                lastProgress = .now
+        // Don't chase a growing source beyond the size we reserved space for.
+        // The final stat rejects growth even if it occurred during the last read.
+        while count < expected {
+            try autoreleasepool {
+                try checkCancellation()
+                let request = min(chunkBytes, Int(expected - count))
+                guard let bytes = try input.read(upToCount: request), !bytes.isEmpty else { throw CopyError.sourceChanged }
+                try write(output, bytes)
+                hash.update(data: bytes)
+                count += Int64(bytes.count)
+                if count == Int64(bytes.count) || lastProgress.duration(to: .now) >= .milliseconds(100) {
+                    progress(.init(bytesCopied: count, expectedBytes: expected))
+                    lastProgress = .now
+                }
             }
-            return true
-        }) { }
+        }
         try checkCancellation()
         var final = stat()
         guard fstat(descriptor, &final) == 0, count == expected, final.st_size == original.st_size,
               final.st_mtimespec.tv_sec == original.st_mtimespec.tv_sec,
               final.st_mtimespec.tv_nsec == original.st_mtimespec.tv_nsec else { throw CopyError.sourceChanged }
         try output.synchronize()
+        var staged = stat()
+        guard fstat(outputDescriptor, &staged) == 0, staged.st_size == expected else { throw POSIXError(.EIO) }
         try checkCancellation()
         progress(.init(bytesCopied: count, expectedBytes: expected))
         try checkCancellation()

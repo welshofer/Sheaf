@@ -34,40 +34,40 @@ actor PersistentSearchIndex {
     /// not the files, so the `-wal` and `-shm` files SQLite keeps beside the cache and the files
     /// `rebuild()` makes are left out too. It is set each time the cache is opened, so a folder
     /// made again, or one that lost the mark, gets it back. The files an earlier version left at
-    /// `legacyURL`, beside the library, are deleted. None of this stops the cache from opening:
-    /// a folder that cannot be made fails the open itself, and one that cannot be marked is
-    /// backed up, as the cache was before.
-    private func prepareFolder() {
-        let manager = FileManager.default
+    /// `legacyURL`, beside the library, are deleted only if they are ordinary files. A failure to mark the
+    /// folder for backup exclusion does not prevent local search.
+    private func prepareFolder() throws -> String {
         var folder = url.deletingLastPathComponent()
-        try? manager.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        guard let path = LocalSQLiteFiles(url)?.checkedPath else { throw SearchIndexError.unavailable }
         var values = URLResourceValues()
         values.isExcludedFromBackup = true
         try? folder.setResourceValues(values)
-        guard let legacyURL else { return }
-        for suffix in ["", "-wal", "-shm"] {
-            let file = URL(fileURLWithPath: legacyURL.path + suffix)
-            if manager.fileExists(atPath: file.path) { try? manager.removeItem(at: file) }
-        }
+        if let legacyURL { _ = LocalSQLiteFiles(legacyURL)?.removeCache() }
+        return path
     }
 
     private func database() throws -> OpaquePointer {
         if let connection { return connection.handle }
-        prepareFolder()
+        let path = try prepareFolder()
         var pointer: OpaquePointer?
-        guard sqlite3_open_v2(url.path, &pointer, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
-              let pointer else {
+        let flags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW
+        let opened = sqlite3_open_v2(path, &pointer, flags, nil)
+        guard opened == SQLITE_OK, let pointer else {
             if let pointer { sqlite3_close(pointer) }
-            throw SearchIndexError.unavailable
+            throw failure(opened)
         }
         connection = Connection(pointer)
         do {
-            try execute("PRAGMA journal_mode=WAL")
-            try execute("PRAGMA cache_size=-4096")
             try execute("PRAGMA busy_timeout=3000")
             let version = try statement("PRAGMA user_version")
-            let current = sqlite3_step(version) == SQLITE_ROW ? sqlite3_column_int(version, 0) : -1
+            let status = sqlite3_step(version)
+            let current = status == SQLITE_ROW ? sqlite3_column_int(version, 0) : -1
             sqlite3_finalize(version)
+            guard status == SQLITE_ROW else { throw failure(status) }
+            guard (0...7).contains(current) else { throw SearchIndexError.unavailable }
+            try execute("PRAGMA journal_mode=WAL")
+            try execute("PRAGMA cache_size=-4096")
             if current != 7 {
                 try execute("DROP TABLE IF EXISTS pages")
                 try execute("DROP TABLE IF EXISTS page_keys")
@@ -80,7 +80,7 @@ actor PersistentSearchIndex {
             try execute("CREATE INDEX IF NOT EXISTS page_document_order ON page_keys(document,number)")
             try execute("DROP INDEX IF EXISTS page_documents")
             try execute("CREATE VIRTUAL TABLE IF NOT EXISTS pages USING fts5(body, document UNINDEXED, number UNINDEXED, original UNINDEXED, tokenize='trigram')")
-            try execute("PRAGMA user_version=7")
+            if current != 7 { try execute("PRAGMA user_version=7") }
         } catch { connection = nil; throw error }
         return pointer
     }
@@ -225,18 +225,27 @@ actor PersistentSearchIndex {
         init(_ observe: @escaping @Sendable (Bool) -> Void) { self.observe = observe }
     }
 
+    /// For each eligible PDF, the first whole-letter match for each normalized term.
+    private typealias PageMatches = [UUID: [String: (number: Int, source: Int64)]]
+
     func search(_ query: String, metadata: [SearchDocument], expectedRevisions: [UUID: String]? = nil,
                 sqliteProgress: @escaping @Sendable (Bool) -> Void = { _ in }) throws -> [SearchHit] {
         try Task.checkCancellation()
         let parsed = SearchQuery(query)
         guard parsed.validationMessage == nil else { return [] }
         let terms = parsed.terms
-        let metadata = metadata.filter { parsed.matchesMetadata($0) }
-        guard !terms.isEmpty, !metadata.isEmpty else { return SearchEngine.search(query, in: metadata) }
+        guard !terms.isEmpty else { return SearchEngine.search(query, in: metadata) }
+        let metadata = try metadata.filter {
+            try Task.checkCancellation()
+            return parsed.matchesMetadata($0)
+        }
+        guard !metadata.isEmpty else { return [] }
         let db = try database()
         try execute("CREATE TEMP TABLE IF NOT EXISTS query_scope (document TEXT PRIMARY KEY) WITHOUT ROWID")
-        try execute("DELETE FROM query_scope")
-        defer { try? execute("DELETE FROM query_scope") }
+        // Keep the revision check, page references and eventual excerpt reads
+        // in one SQLite snapshot. Only the temporary query scope is written.
+        try execute("BEGIN")
+        defer { try? execute("ROLLBACK") }
         // A caller with revision-bound records must never search a previous PDF's pages
         // while extraction is paused or has failed for its replacement.
         let insert = try statement(expectedRevisions == nil
@@ -271,7 +280,7 @@ actor PersistentSearchIndex {
             sqlite3_progress_handler(db, 0, nil, nil)
             withExtendedLifetime(progress) { }
         }
-        var matches: [UUID: [Int: String]] = [:]
+        var matches: PageMatches = [:]
         for term in Set(terms) {
             try Task.checkCancellation()
             if term.count < 3 {
@@ -287,26 +296,20 @@ actor PersistentSearchIndex {
             guard status == SQLITE_ROW else { try requireDone(status); continue }
             // Keep large bodies out of the sort. Reuse this lookup for
             // every candidate needing a whole-letter check for the term.
-            let original = try self.statement("SELECT original,body FROM pages WHERE rowid=?")
-            defer { sqlite3_finalize(original) }
+            let body = try self.statement("SELECT body FROM pages WHERE rowid=?")
+            defer { sqlite3_finalize(body) }
             var foundDocuments = Set<UUID>()
             while status == SQLITE_ROW {
                 try Task.checkCancellation()
                 // SQLite compares code points, so `instr` and `MATCH` also return a page where the
                 // term's last letter carries one more vowel sign or tone mark, as Hindi and Thai
-                // write them. `SearchEngine.search` compares whole letters and rejects that page,
-                // so a document is found only by a page that passes the same check here; until
-                // then its next row is tried.
+                // write them. Verify whole letters before accepting the page, just
+                // as an in-memory search would. Otherwise try its next row.
                 if let id = UUID(uuidString: text(statement, 0)), !foundDocuments.contains(id) {
-                    let reset = sqlite3_reset(original)
-                    guard reset == SQLITE_OK else { throw failure(reset) }
-                    let bound = sqlite3_bind_int64(original, 1, sqlite3_column_int64(statement, 2))
-                    guard bound == SQLITE_OK else { throw failure(bound) }
-                    let originalStatus = sqlite3_step(original)
-                    if originalStatus != SQLITE_ROW { try requireDone(originalStatus); throw SearchIndexError.unavailable }
-                    if text(original, 1).contains(term) {
+                    let row = sqlite3_column_int64(statement, 2)
+                    if try pageColumn(body, row: row).contains(term) {
                         foundDocuments.insert(id)
-                        matches[id, default: [:]][Int(sqlite3_column_int(statement, 1))] = text(original, 0)
+                        matches[id, default: [:]][term] = (Int(sqlite3_column_int64(statement, 1)), row)
                     }
                 }
                 status = sqlite3_step(statement)
@@ -314,24 +317,34 @@ actor PersistentSearchIndex {
             try requireDone(status)
         }
         try Task.checkCancellation()
-        let candidates = metadata.map { document in
-            var result = document
-            result.pages = (matches[document.id] ?? [:]).sorted { $0.key < $1.key }.map { .init(number: $0.key, text: $0.value) }
-            return result
-        }
-        let results = SearchEngine.search(query, in: candidates)
+        // Keep only row IDs while ranking. A rejected document, a match in
+        // notes, or a second matching page needs no original text at all.
+        let original = try statement("SELECT original FROM pages WHERE rowid=?")
+        defer { sqlite3_finalize(original) }
+        let results = try SearchEngine.search(parsed, in: metadata, firstPages: { matches[$0.id] ?? [:] },
+                                              pageText: { try pageColumn(original, row: $0) })
         try Task.checkCancellation()
         return results
+    }
+
+    private func pageColumn(_ statement: OpaquePointer, row: Int64) throws -> String {
+        let reset = sqlite3_reset(statement)
+        guard reset == SQLITE_OK else { throw failure(reset) }
+        let bound = sqlite3_bind_int64(statement, 1, row)
+        guard bound == SQLITE_OK else { throw failure(bound) }
+        let status = sqlite3_step(statement)
+        guard status == SQLITE_ROW else { try requireDone(status); throw SearchIndexError.unavailable }
+        return text(statement, 0)
     }
 
     /// Short terms have no trigram. Seek each eligible PDF in page order
     /// and stop at its first whole-letter match. Limiting the SQL rows to
     /// one would let an earlier partial grapheme hide a later valid hit.
-    private func shortMatches(_ term: String, into matches: inout [UUID: [Int: String]]) throws {
+    private func shortMatches(_ term: String, into matches: inout PageMatches) throws {
         let documents = try statement("SELECT document FROM query_scope")
         defer { sqlite3_finalize(documents) }
         let pages = try statement("""
-            SELECT keys.number, pages.body, pages.original
+            SELECT keys.number, pages.body, keys.rowid
             FROM page_keys AS keys CROSS JOIN pages ON pages.rowid = keys.rowid
             WHERE keys.document = ?2 AND instr(pages.body, ?1) > 0
             ORDER BY keys.number, keys.rowid
@@ -352,7 +365,7 @@ actor PersistentSearchIndex {
                 try Task.checkCancellation()
                 guard text(pages, 1).contains(term) else { continue }
                 if let id = UUID(uuidString: text(documents, 0)) {
-                    matches[id, default: [:]][Int(sqlite3_column_int(pages, 0))] = text(pages, 2)
+                    matches[id, default: [:]][term] = (Int(sqlite3_column_int64(pages, 0)), sqlite3_column_int64(pages, 2))
                 }
                 break
             }
@@ -366,10 +379,7 @@ actor PersistentSearchIndex {
 
     func rebuild() throws {
         connection = nil
-        for suffix in ["", "-wal", "-shm"] {
-            let file = URL(fileURLWithPath: url.path + suffix)
-            if FileManager.default.fileExists(atPath: file.path) { try FileManager.default.removeItem(at: file) }
-        }
+        guard LocalSQLiteFiles(url)?.removeCache() == true else { throw SearchIndexError.unavailable }
         _ = try database()
     }
 }

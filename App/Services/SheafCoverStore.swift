@@ -147,8 +147,9 @@ actor SheafCoverStore {
     func prepare(_ documents: [(sha256: String, relativePath: String)], in folder: PDFFolder) async {
         guard let fd = cache?.open() else { return }
         defer { Darwin.close(fd) }
-        for document in documents where PDFLibraryPath.isDigest(document.sha256) && !failed.contains(document.sha256) {
+        for document in documents {
             if Task.isCancelled { return }
+            guard PDFLibraryPath.isDigest(document.sha256), !failed.contains(document.sha256) else { continue }
             var info = stat()
             guard drawing[document.sha256] == nil,
                   fstatat(fd, document.sha256 + ".jpg", &info, AT_SYMLINK_NOFOLLOW) != 0, errno == ENOENT else { continue }
@@ -171,6 +172,7 @@ actor SheafCoverStore {
         // hash plus ".jpg" can belong to us, even on a case-insensitive disk.
         var unused: [String] = []
         while true {
+            if Task.isCancelled { return 0 }
             errno = 0
             guard let entry = readdir(entries) else {
                 guard errno == 0 else { return 0 }
@@ -185,6 +187,7 @@ actor SheafCoverStore {
         }
         var removed = 0
         for digest in unused {
+            if Task.isCancelled { break }
             let name = digest + ".jpg"
             var info = stat()
             guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0,

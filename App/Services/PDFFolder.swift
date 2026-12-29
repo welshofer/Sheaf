@@ -254,10 +254,12 @@ actor PDFFolder {
     }
 
     /// Keeps the proofs of the PDFs a scan just saw. Failing to save costs only time later.
-    private func saveProofs(keeping paths: Set<String>) {
-        let before = verifiedFiles.count
-        verifiedFiles = verifiedFiles.filter { paths.contains($0.key) }
-        guard proofsChanged || verifiedFiles.count != before || verifiedFiles.count != savedProofCount else { return }
+    private func saveProofs(keeping paths: Set<String>?) {
+        if let paths, verifiedFiles.keys.contains(where: { !paths.contains($0) }) {
+            verifiedFiles = verifiedFiles.filter { paths.contains($0.key) }
+            proofsChanged = true
+        }
+        guard proofsChanged || verifiedFiles.count != savedProofCount else { return }
         let saved = SavedProofs(files: verifiedFiles.mapValues { .init(stamp: $0.stamp, digest: $0.digest) })
         guard let data = try? JSONEncoder().encode(saved), data.count <= Self.maximumProofBytes else { return }
         if (try? writeSavedEntry(data, to: proofsURL)) != nil {
@@ -377,8 +379,8 @@ actor PDFFolder {
     // MARK: Scanning
 
     /// Lists every PDF under the folder. Symbolic links are never followed and
-    /// hidden items are skipped. A file whose size and date match `known` keeps
-    /// its known contents hash; any other downloaded file is read once to hash it.
+    /// hidden items are skipped. A hash is reused only while the file's identity,
+    /// size and timestamps still match the verified stamp for that hash.
     /// A file that is not downloaded, cannot be read, or is too large is reported
     /// without a hash, so the library can tell "present" from "gone".
     ///
@@ -391,24 +393,28 @@ actor PDFFolder {
         let lease = try folderLease()
         var flatRoot = Self.measure(lease.rootURL, directory: true)
         loadProofs()
-        let knownByPath = Dictionary(known.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        let knownByPath = Dictionary(known.lazy.map { ($0.relativePath, $0.sha256) }, uniquingKeysWith: { first, _ in first })
         let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey, .isRegularFileKey]
+        let resourceKeys = Set(keys)
         var observations: [PDFFileObservation] = [], issues: [Issue] = []
         var downloads = DownloadList(folderID: lease.id)
         var placeholders: [String: (file: PDFFileObservation, target: DownloadTarget?)] = [:]
         var isComplete = true, hashedFiles = 0, inspected = 0
         guard let rootID = lease.directoryID else { throw FolderError.accessLost }
         var directories: [(url: URL, path: String, depth: Int, id: DirectoryID)] = [(lease.rootURL, "", 0, rootID)]
+        var listings: [(url: URL, stamp: PDFFileStamp)] = []
 
         walk: while let directory = directories.popLast() {
             try Task.checkCancellation()
             // Other files may have been read since this directory was listed.
             // A new folder or link at its name cannot supply its children.
-            guard DirectoryID(directory.url) == directory.id else { throw FolderError.scanChanged }
-            let children: [URL]
+            guard DirectoryID(directory.url) == directory.id,
+                  let stamp = Self.measure(directory.url, directory: true) else { throw FolderError.scanChanged }
+            let children: [(url: URL, name: String)]
             do {
                 children = try FileManager.default.contentsOfDirectory(at: directory.url, includingPropertiesForKeys: keys)
-                    .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                    .map { ($0, $0.lastPathComponent) }
+                    .sorted { $0.1 < $1.1 }
             } catch {
                 if directory.path.isEmpty, Self.permissionDenied(error) {
                     activeLease = nil
@@ -419,7 +425,8 @@ actor PDFFolder {
                 continue
             }
             guard DirectoryID(directory.url) == directory.id else { throw FolderError.scanChanged }
-            for child in children {
+            listings.append((directory.url, stamp))
+            for (child, name) in children {
                 try Task.checkCancellation()
                 inspected += 1
                 guard inspected <= maximumScanItems else {
@@ -427,15 +434,25 @@ actor PDFFolder {
                     isComplete = false
                     break walk
                 }
-                let name = child.lastPathComponent
                 func path(_ name: String) -> String { directory.path.isEmpty ? name : directory.path + "/" + name }
 
                 // Older systems show a file that is not downloaded as ".Name.pdf.icloud".
                 if let original = Self.placeholderOriginalName(name) {
+                    var info = stat()
+                    let inspectedMarker = lstat(child.path, &info) == 0
+                    guard inspectedMarker, info.st_mode & S_IFMT == S_IFREG else {
+                        // Links and folders can't request a download. Failure to
+                        // identify a known item's marker can't prove it missing.
+                        if !inspectedMarker || knownByPath[path(original)] != nil {
+                            issues.append(Issue(relativePath: path(original), message: "This item could not be inspected."))
+                            isComplete = false
+                        }
+                        continue
+                    }
                     do {
                         let relativePath = path(original)
                         let file = try PDFFileObservation(relativePath: relativePath, sha256: nil, byteCount: 0, isDownloaded: false)
-                        let target = DownloadTarget(Self.measure(child), parent: directory.id, marker: name)
+                        let target = DownloadTarget(Self.stamp(info), parent: directory.id, marker: name)
                         placeholders[relativePath] = (file, target)
                     } catch {
                         // A PDF that is here but cannot be recorded leaves the scan incomplete.
@@ -446,7 +463,7 @@ actor PDFFolder {
                     continue
                 }
                 guard name.unicodeScalars.first != "." else { continue }
-                guard let values = try? child.resourceValues(forKeys: Set(keys)) else {
+                guard let values = try? child.resourceValues(forKeys: resourceKeys) else {
                     issues.append(Issue(relativePath: path(name), message: "This item could not be inspected."))
                     isComplete = false
                     continue
@@ -480,9 +497,9 @@ actor PDFFolder {
                     if isDownloaded, let before = measured {
                         if before.byteCount > maximumPDFBytes {
                             issues.append(Issue(relativePath: relativePath, message: FolderError.tooLargeToRead.localizedDescription))
-                        } else if let entry = knownByPath[relativePath],
+                        } else if let knownDigest = knownByPath[relativePath],
                                   let verified = verifiedFiles[relativePath], verified.stamp == before,
-                                  verified.digest == entry.sha256 {
+                                  verified.digest == knownDigest {
                             digest = verified.digest
                         } else {
                             let reading = await contentsHash(of: child)
@@ -512,9 +529,13 @@ actor PDFFolder {
                     throw FolderError.superseded
                 } catch FolderError.scanChanged {
                     throw FolderError.scanChanged
+                } catch FolderError.sourceChanged {
+                    measured = nil
+                    issues.append(Issue(relativePath: relativePath, message: "This PDF changed while it was being read."))
                 } catch {
                     issues.append(Issue(relativePath: relativePath, message: error.localizedDescription))
                 }
+                if measured == nil { isComplete = false }
                 do {
                     observations.append(try PDFFileObservation(
                         relativePath: relativePath, sha256: digest,
@@ -536,6 +557,18 @@ actor PDFFolder {
             activeLease = nil
             throw FolderError.accessLost
         }
+        // A file can move into an already listed directory while a sibling
+        // is being read. The walk can then miss it in both locations.
+        if isComplete {
+            for listing in listings {
+                try Task.checkCancellation()
+                if Self.measure(listing.url, directory: true) != listing.stamp {
+                    isComplete = false
+                    issues.append(Issue(relativePath: "", message: FolderError.scanChanged.localizedDescription))
+                    break
+                }
+            }
+        }
         // A provider can leave its marker alongside the actual file. Prefer the
         // file's own download state and measurements in either directory order.
         if !placeholders.isEmpty {
@@ -546,8 +579,7 @@ actor PDFFolder {
             }
         }
         // Only a scan that saw the whole folder may drop the proof of a file it did not see.
-        if isComplete { saveProofs(keeping: Set(observations.map(\.relativePath))) }
-        else { saveProofs(keeping: Set(verifiedFiles.keys)) }
+        saveProofs(keeping: isComplete ? Set(observations.lazy.map(\.relativePath)) : nil)
         if isComplete, issues.isEmpty, verifiedFiles.count == observations.count,
            observations.allSatisfy({ $0.sha256 != nil }), flatRoot == Self.measure(lease.rootURL, directory: true) {
             flatScanRoot = flatRoot
@@ -837,15 +869,16 @@ actor PDFFolder {
         fileprivate let stamp: PDFFileStamp
     }
 
-    func identify(_ file: URL) throws -> ImportSource {
+    func identify(_ file: URL) async throws -> ImportSource {
         let stamp = try checkedStamp(of: file)
-        let digest = try services.sha256(file)
+        let digest = try await contentsHash(of: file).get()
+        try Task.checkCancellation()
         guard Self.measure(file) == stamp else { throw FolderError.sourceChanged }
         return ImportSource(url: file, digest: digest, stamp: stamp)
     }
 
-    func digest(of file: URL) throws -> String {
-        try identify(file).digest
+    func digest(of file: URL) async throws -> String {
+        try await identify(file).digest
     }
 
     private func checkedStamp(of file: URL) throws -> PDFFileStamp {
@@ -912,6 +945,19 @@ actor PDFFolder {
         name.folding(options: [.caseInsensitive], locale: nil)
     }
 
+    /// A dangling link occupies its name too. On older iCloud volumes a
+    /// placeholder can be the only directory entry for an existing PDF.
+    private static func nameTaken(at destination: URL) throws -> Bool {
+        var info = stat()
+        if lstat(destination.path, &info) == 0 { return true }
+        guard errno == ENOENT else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let marker = destination.deletingLastPathComponent()
+            .appendingPathComponent("." + destination.lastPathComponent + ".icloud")
+        if lstat(marker.path, &info) == 0 { return true }
+        guard errno == ENOENT || errno == ENAMETOOLONG else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        return false
+    }
+
     /// The library path a PDF has after its file is renamed to `name`. The file stays in
     /// its own folder and keeps its extension as written; ".pdf" typed at the end of
     /// `name` is not doubled. Throws `invalidName` for a name a file cannot have.
@@ -935,13 +981,23 @@ actor PDFFolder {
     /// The action belongs to the selection that supplied the library. A new
     /// selection can reach this actor before the store hears about it, and
     /// the file or its parent can be replaced while coordination is pending.
-    private func changeFile(at relativePath: String, folderID: UUID,
-                            _ change: (PDFFolderLease, URL, DirectoryID, PDFFileStamp) throws -> FileUndo?) throws -> FileUndo? {
+    private func changeFile(_ expected: Fingerprint, folderID: UUID,
+                            _ change: (PDFFolderLease, URL, DirectoryID, PDFFileStamp) throws -> FileUndo?) async throws -> FileUndo? {
         guard activeLease?.id == folderID else { throw FolderError.staleFileAction }
-        let (folder, url) = try locate(relativePath)
+        // The file can change before the watcher has requested another scan.
+        // Never act on the current occupant of a previously confirmed name.
+        let relativePath = expected.relativePath
+        let file: PDFFileLease
+        do { file = try open(relativePath: relativePath, requestingDownload: false) }
+        catch FolderError.notDownloaded { throw FolderError.staleFileAction }
+        let folder = file.folder, url = file.url, parent = file.parent, original = file.stamp
+        guard let root = folder.directoryID, folder.id == folderID,
+              file.byteCount <= maximumPDFBytes, file.byteCount == expected.byteCount,
+              file.modifiedAt == expected.modifiedAt,
+              verifiedFiles[relativePath].map({ $0.stamp == original }) ?? true,
+              try await contentMatches(file, sha256: expected.sha256),
+              activeLease === folder else { throw FolderError.staleFileAction }
         let directory = url.deletingLastPathComponent()
-        guard let root = folder.directoryID, let parent = DirectoryID(directory),
-              let original = Self.measure(url) else { throw FolderError.staleFileAction }
         var result: Result<FileUndo?, Error>?
         services.coordinateWriting(folder.rootURL) {
             result = Result {
@@ -959,10 +1015,11 @@ actor PDFFolder {
 
     /// Renames one PDF where it lives, because the user asked for that name. It stays in
     /// its own folder and keeps the extension as written. Nothing is ever replaced.
-    func rename(relativePath: String, to name: String, folderID: UUID, undo: FileUndo?) throws -> FileUndo? {
+    func rename(_ expected: Fingerprint, to name: String, folderID: UUID, undo: FileUndo?) async throws -> FileUndo? {
+        let relativePath = expected.relativePath
         let newPath = try Self.renamedPath(of: relativePath, to: name)
         guard newPath != relativePath else { return nil }
-        return try changeFile(at: relativePath, folderID: folderID) { folder, url, parent, original in
+        let inverse = try await changeFile(expected, folderID: folderID) { folder, url, parent, original in
             let destination = url.deletingLastPathComponent().appendingPathComponent(PDFLibraryPath.filename(of: newPath))
             if let undo {
                 guard undo.selection == folder.id, undo.relativePath == relativePath,
@@ -972,22 +1029,25 @@ actor PDFFolder {
             }
             // On most volumes a change of capitals alone names the same file.
             let sameButForCase = newPath.compare(relativePath, options: .caseInsensitive) == .orderedSame
-            if !sameButForCase, (try? destination.checkResourceIsReachable()) == true { throw FolderError.nameTaken }
+            if !sameButForCase || Self.measure(destination) != original,
+               try Self.nameTaken(at: destination) { throw FolderError.nameTaken }
             // Fails rather than replaces if the name was taken a moment ago.
             try FileManager.default.moveItem(at: url, to: destination)
             return Self.inverse(in: folder, path: newPath, source: destination, parent: parent, original: original)
         }
+        verifiedFiles[newPath] = nil
+        return inverse
     }
 
     /// Moves one PDF to the Trash, because the user asked for that. The user can put it
     /// back from there; Sheaf never removes a file outright.
     /// Offer Undo only when the system tells us where the same file went.
     @discardableResult
-    func trash(relativePath: String, folderID: UUID) throws -> FileUndo? {
+    func trash(_ expected: Fingerprint, folderID: UUID) async throws -> FileUndo? {
         let trash = services.trash
-        return try changeFile(at: relativePath, folderID: folderID) { folder, url, parent, original in
+        return try await changeFile(expected, folderID: folderID) { folder, url, parent, original in
             guard let source = try trash(url) else { return nil }
-            return Self.inverse(in: folder, path: relativePath, source: source, parent: parent, original: original)
+            return Self.inverse(in: folder, path: expected.relativePath, source: source, parent: parent, original: original)
         }
     }
 
@@ -1002,7 +1062,7 @@ actor PDFFolder {
         var result: Result<Void, Error>?
         services.coordinateWriting(folder.rootURL) {
             result = Result {
-                guard (try? destination.checkResourceIsReachable()) != true else { throw FolderError.nameTaken }
+                guard try !Self.nameTaken(at: destination) else { throw FolderError.nameTaken }
                 guard let root = folder.directoryID, DirectoryID(folder.rootURL) == root,
                       DirectoryID(destination.deletingLastPathComponent()) == undo.parent,
                       Self.measure(undo.source) == undo.stamp else { throw FolderError.staleUndo }
@@ -1061,7 +1121,7 @@ actor PDFFolder {
                         let name = stem + suffix
                         let destination = folder.rootURL.appendingPathComponent(name)
                         guard !heldNames.contains(Self.caseFolded(name)),
-                              !FileManager.default.fileExists(atPath: destination.path) else { continue }
+                              try !Self.nameTaken(at: destination) else { continue }
                         // Fails rather than replaces if the name was taken a moment ago.
                         guard folder.stillAtRoot else { throw FolderError.accessLost }
                         try FileManager.default.moveItem(at: incoming, to: destination)
@@ -1109,13 +1169,13 @@ actor PDFFolder {
     // MARK: Helpers
 
     /// Read fresh on every call; a URL's own resource values can be cached.
-    private static func measure(_ url: URL, directory: Bool = false) -> PDFFileStamp? {
+    fileprivate static func measure(_ url: URL, directory: Bool = false) -> PDFFileStamp? {
         var info = stat()
         guard lstat(url.path, &info) == 0, (info.st_mode & S_IFMT) == (directory ? S_IFDIR : S_IFREG) else { return nil }
         return stamp(info)
     }
 
-    private static func stamp(_ info: stat) -> PDFFileStamp {
+    fileprivate static func stamp(_ info: stat) -> PDFFileStamp {
         return PDFFileStamp(device: info.st_dev, inode: info.st_ino, byteCount: info.st_size,
                             modifiedSeconds: Int64(info.st_mtimespec.tv_sec),
                             modifiedNanoseconds: Int64(info.st_mtimespec.tv_nsec),
@@ -1283,21 +1343,35 @@ extension PDFFolderFileServices {
         },
         requestDownload: { try FileManager.default.startDownloadingUbiquitousItem(at: $0) },
         sha256: { url in
+            guard url.isFileURL, let expected = PDFFolder.measure(url) else { throw PDFFolder.FolderError.notAPDF }
+            guard expected.byteCount <= DocumentLimits.maximumPDFBytes else { throw PDFFolder.FolderError.tooLargeToRead }
             var coordinationError: NSError?
             var result: Result<String, Error>?
             NSFileCoordinator().coordinate(readingItemAt: url, options: .withoutChanges, error: &coordinationError) { readable in
                 result = Result {
-                    let handle = try FileHandle(forReadingFrom: readable)
+                    // The provider can change the path while coordination is
+                    // pending. Check the opened file and bound even a growing read.
+                    let fd = Darwin.open(readable.path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)
+                    guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+                    let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
                     defer { try? handle.close() }
+                    var info = stat()
+                    guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG,
+                          PDFFolder.stamp(info) == expected else { throw PDFFolder.FolderError.sourceChanged }
                     var hash = SHA256()
-                    var finished = false
-                    while !finished {
+                    var remaining = expected.byteCount
+                    while remaining > 0 {
                         try Task.checkCancellation()
                         // Each chunk is released before the next is read, whatever the file's size.
                         try autoreleasepool {
-                            guard let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty else { finished = true; return }
+                            guard let chunk = try handle.read(upToCount: Int(min(remaining, 1_048_576))),
+                                  !chunk.isEmpty else { throw PDFFolder.FolderError.sourceChanged }
                             hash.update(data: chunk)
+                            remaining -= Int64(chunk.count)
                         }
+                    }
+                    guard fstat(fd, &info) == 0, PDFFolder.stamp(info) == expected else {
+                        throw PDFFolder.FolderError.sourceChanged
                     }
                     return hash.finalize().map { String(format: "%02x", $0) }.joined()
                 }

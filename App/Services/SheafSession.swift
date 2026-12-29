@@ -68,19 +68,27 @@ final class SheafSession {
     }
     @ObservationIgnored private var spotlight: SheafSpotlight?
     @ObservationIgnored private var coverPreparation: Task<Void, Never>?
+    @ObservationIgnored private var coversPending = false
 
     /// Draws the covers that are not saved yet, a little after the library last changed.
     private func prepareCovers() {
+        coversPending = true
         coverPreparation?.cancel()
-        coverPreparation = Task { [weak self] in
+        guard workBudget.allowsHeavyWork else { return }
+        coverPreparation = Task(priority: .utility) { [weak self] in
             do { try await Task.sleep(for: .seconds(3)) } catch { return }
             guard let self else { return }
-            let wanted = store.visibleDocuments.filter { !$0.isMissing }.map { (sha256: $0.sha256, relativePath: $0.relativePath) }
+            let wanted = store.documents.compactMap { document in
+                document.isHidden || document.isMissing ? nil : (sha256: document.sha256, relativePath: document.relativePath)
+            }
             await SheafCoverStore.shared.prepare(wanted, in: store.folder)
             guard !Task.isCancelled else { return }
             // Every record keeps its cover, hidden and missing ones too. What is left over
             // belonged to a file that has changed or a PDF that was forgotten.
             await SheafCoverStore.shared.removeOrphans(keeping: Set(store.documents.map(\.sha256)))
+            guard !Task.isCancelled else { return }
+            coversPending = false
+            coverPreparation = nil
         }
     }
 
@@ -94,6 +102,13 @@ final class SheafSession {
         self.spotlight = spotlight
         let indexerChange = store.onChange
         store.onChange = { [weak self] in indexerChange?(); self?.spotlight?.libraryChanged(); self?.prepareCovers() }
+        // Suspend background drawing alongside extraction. Visible covers
+        // still load on demand, and a completed pass stays complete.
+        let budgetChange = workBudget.onChange
+        workBudget.onChange = { [weak self] in
+            budgetChange?()
+            if let self, coversPending { prepareCovers() }
+        }
         spotlight.libraryChanged()
         prepareCovers()
     }
@@ -126,6 +141,10 @@ final class SheafSession {
 
     isolated deinit {
         memoryPressure?.cancel()
+        coverPreparation?.cancel()
+        downloadWatch?.cancel()
+        folderWatchStart?.cancel()
+        folderChangeScan?.cancel()
         folderWatcher?.stop()
     }
 
@@ -178,6 +197,7 @@ final class SheafSession {
         // A message about shared items describes the last share only, so it
         // does not outlive the activation that reported it.
         sharedItemsMessage = nil
+        isInFront = true
         workBudget.setApplicationBackgrounded(false)
         if !hasBecomeActive {
             hasBecomeActive = true
@@ -191,13 +211,14 @@ final class SheafSession {
             // instead of after the scan.
             indexer.showSavedCollections()
         }
-        isInFront = true
+        guard isInFront else { return }
         spotlight?.retryIfNeeded()
         await store.scanFolder()
+        guard isInFront else { return }
         if folderWatcher == nil { watchFolder() }
         indexer.start()
         await addSharedItems()
-        if store.requestedDownloads { watchDownloads(request: false) }
+        if isInFront, store.requestedDownloads { watchDownloads(request: false) }
     }
 
     func enteredBackground() {
@@ -513,6 +534,7 @@ final class SheafSession {
 
     private func releaseMemory() {
         workBudget.noteMemoryPressure()
+        indexer.releaseMemory()
         NotificationCenter.default.post(name: .gatherMemoryPressure, object: nil)
         Task { await SheafCoverStore.shared.releaseMemory() }
     }

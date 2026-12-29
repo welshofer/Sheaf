@@ -53,6 +53,8 @@ bash Scripts/verify_on_mac.sh
 
 This checks the generated project, runs the Swift package and native PDF tests, checks the simulator test runner, builds both apps and the extension, and compiles both interface test suites. Logs go under `DerivedData/Verification-*`. For a quick check of the core library alone, run `swift test`.
 
+Run `bash Scripts/benchmark_library_on_mac.sh` to compare optimized builds on the same Mac. It checks results and reports the median of five warm runs for catalog planning and SQLite search on synthetic data. Timings exclude folder traversal, text extraction, index construction, and interface rendering.
+
 The interface tests run separately with synthetic data. For iOS, choose one dedicated simulator from `xcrun simctl list devices available` and replace the placeholder with its UDID.
 
 ```sh

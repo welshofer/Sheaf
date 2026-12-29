@@ -35,14 +35,15 @@ final class ShareViewController: UIViewController {
         let providers = (extensionContext?.inputItems as? [NSExtensionItem] ?? []).flatMap { $0.attachments ?? [] }
         guard !providers.isEmpty else { return "This app did not provide a supported attachment." }
         let id = UUID()
-        let staging = inbox.appendingPathComponent("." + id.uuidString, isDirectory: true)
+        var ownedStaging: URL?
         let final = inbox.appendingPathComponent(id.uuidString, isDirectory: true)
         var status = ShareCaptureStatus(id: id, expectedAttachments: providers.count)
         progress.batchID = id; progress.total = providers.count; progress.current = 0; progress.fraction = nil
         defer { if progress.batchID == id { progress.batchID = nil } }
         do {
             try IntakeEnvelope.validate(context: context, attachmentCount: providers.count)
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: true)
+            let staging = try IntakeValidation.createStagingDirectory(in: inbox, id: id)
+            ownedStaging = staging
             try status.write(to: staging)
             // Each attachment Sheaf cannot keep, or that is over its own size
             // limit, is left out and counted; the rest of the share is kept.
@@ -77,9 +78,13 @@ final class ShareViewController: UIViewController {
         } catch {
             let reason = (error as? SharedAttachmentStager.StageError)?.message(for: .sheaf) ?? error.localizedDescription
             status.phase = error is CancellationError ? .cancelled : .failed
-            status.updatedAt = .now; status.message = String(reason.prefix(2_000))
-            if status.completedAttachments == 0 { try? FileManager.default.removeItem(at: staging) }
-            else { try? status.write(to: staging) }
+            // Provider errors may include personal paths. Keep them out of
+            // the durable receipt shared with the app.
+            status.updatedAt = .now
+            if let staging = ownedStaging {
+                if status.completedAttachments == 0 { try? FileManager.default.removeItem(at: staging) }
+                else { try? status.write(to: staging) }
+            }
             return error is CancellationError ? "Sharing cancelled. Nothing was added to Sheaf." :
                 reason + " Nothing was added to Sheaf."
         }

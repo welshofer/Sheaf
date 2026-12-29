@@ -37,6 +37,7 @@ actor IntakeQueue {
     func validate(_ folder: URL) throws -> IntakeValidation.Batch {
         guard folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL,
               let id = UUID(uuidString: folder.lastPathComponent) else { throw IntakeValidation.ValidationError.wrongIdentity }
+        try IntakeValidation.requireDirectory(root)
         return try IntakeValidation.read(folder: folder, expectedID: id)
     }
 
@@ -58,6 +59,7 @@ actor IntakeQueue {
     func acknowledge(_ folder: URL) throws {
         guard folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL,
               UUID(uuidString: folder.lastPathComponent) != nil else { throw IntakeValidation.ValidationError.wrongIdentity }
+        try IntakeValidation.requireDirectory(root)
         try IntakeValidation.requireDirectory(folder)
         try FileManager.default.removeItem(at: folder)
         // Nothing is left to retry, so the list of its added files goes too.
@@ -92,6 +94,7 @@ actor IntakeQueue {
     private func addedList(for folder: URL) throws -> URL {
         guard folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL,
               UUID(uuidString: folder.lastPathComponent) != nil else { throw IntakeValidation.ValidationError.wrongIdentity }
+        try IntakeValidation.requireDirectory(root)
         return root.appendingPathComponent("." + folder.lastPathComponent + ".added.json")
     }
 
@@ -129,6 +132,7 @@ actor IntakeQueue {
     func quarantine(_ folder: URL, reason: String) throws {
         guard folder.deletingLastPathComponent().standardizedFileURL == root.standardizedFileURL,
               !folder.lastPathComponent.hasPrefix(".") else { throw IntakeValidation.ValidationError.wrongIdentity }
+        try IntakeValidation.requireDirectory(root)
         try FileManager.default.createDirectory(at: reviewRoot, withIntermediateDirectories: true)
         try IntakeValidation.requireDirectory(reviewRoot)
         let destination = reviewRoot.appendingPathComponent(UUID().uuidString, isDirectory: true)
@@ -280,6 +284,7 @@ actor IntakeQueue {
     /// area, so only their receipt changes; unpublished shares move there first.
     func discard(_ item: IntakeReviewItem) throws {
         if item.source == .unpublishedShare { return try discardUnpublishedShare(item) }
+        try IntakeValidation.requireDirectory(root)
         try IntakeValidation.requireDirectory(reviewRoot)
         let folder = reviewRoot.appendingPathComponent(item.id.uuidString, isDirectory: true)
         var receipt: Receipt
@@ -303,19 +308,21 @@ actor IntakeQueue {
     /// Returns the published batch folder.
     @discardableResult
     func enqueue(file: URL, name: String) throws -> URL {
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        try IntakeValidation.requireDirectory(root)
+        try Task.checkCancellation()
+        // This is the scanner's own finished PDF. Keep the system's fast
+        // same-volume copy, but never ask it to copy a tree or an oversized file.
+        let expected = try IntakeValidation.attachmentSize(file, as: .pdf)
         let id = UUID()
-        let staging = root.appendingPathComponent("." + id.uuidString, isDirectory: true)
+        let staging = try IntakeValidation.createStagingDirectory(in: root, id: id)
         let final = root.appendingPathComponent(id.uuidString, isDirectory: true)
         let filename = IntakeEnvelope.attachmentFilename(index: 0, stem: Self.keptStem(name), pathExtension: "pdf")
         do {
             try Task.checkCancellation()
-            try FileManager.default.createDirectory(at: staging, withIntermediateDirectories: false)
             try FileManager.default.copyItem(at: file, to: staging.appendingPathComponent(filename))
             let envelope = IntakeEnvelope(id: id, context: "", filenames: [filename])
             try JSONEncoder().encode(envelope).write(to: staging.appendingPathComponent("manifest.json"), options: .atomic)
-            _ = try IntakeValidation.read(folder: staging, expectedID: id)
+            let staged = try IntakeValidation.read(folder: staging, expectedID: id)
+            guard staged.byteCount == expected else { throw VerifiedFileCopy.CopyError.sourceChanged }
             // One rename publishes the complete batch; dot-prefixed folders are never drained.
             try Task.checkCancellation()
             try FileManager.default.moveItem(at: staging, to: final)

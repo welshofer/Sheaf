@@ -291,10 +291,12 @@ private final class PageTextDatabase {
             guard errno == ENOENT else { throw PageTextError.unavailable }
             return false
         }
-        guard info.st_mode & S_IFMT == S_IFREG else { throw PageTextError.unavailable }
+        guard info.st_mode & S_IFMT == S_IFREG, let path = LocalSQLiteFiles(url)?.checkedPath else {
+            throw PageTextError.unavailable
+        }
         var connection: OpaquePointer?, check: OpaquePointer?
         defer { sqlite3_finalize(check); sqlite3_close(connection) }
-        var code = sqlite3_open_v2(url.path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil)
+        var code = sqlite3_open_v2(path, &connection, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
         if code == SQLITE_OK { code = sqlite3_exec(connection, "PRAGMA busy_timeout=3000", nil, nil, nil) }
         if code == SQLITE_OK { code = sqlite3_prepare_v2(connection, "PRAGMA integrity_check(1)", -1, &check, nil) }
         if code == SQLITE_OK { code = sqlite3_step(check) }
@@ -316,9 +318,10 @@ private final class PageTextDatabase {
             guard flock(setupLock, LOCK_EX) == 0 else { Darwin.close(setupLock); throw PageTextError.unavailable }
         }
         defer { if setupLock >= 0 { Darwin.close(setupLock) } }
+        guard let path = LocalSQLiteFiles(url)?.checkedPath else { throw PageTextError.unavailable }
         var pointer: OpaquePointer?
         let flags = readOnly ? SQLITE_OPEN_READONLY : SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE
-        let opened = sqlite3_open_v2(url.path, &pointer, flags | SQLITE_OPEN_NOMUTEX, nil)
+        let opened = sqlite3_open_v2(path, &pointer, flags | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_NOFOLLOW, nil)
         guard opened == SQLITE_OK, let pointer else {
             if let pointer { sqlite3_close(pointer) }
             throw failure(opened)

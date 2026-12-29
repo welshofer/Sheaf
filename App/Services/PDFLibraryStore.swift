@@ -1292,7 +1292,9 @@ final class PDFLibraryStore {
                 throw PDFFolder.FolderError.nameTaken
             }
             guard let folderID = scannedFolderID else { throw PDFFolder.FolderError.staleFileAction }
-            let inverse = try await folder.rename(relativePath: original, to: name, folderID: folderID, undo: undo)
+            let expected = PDFFolder.Fingerprint(relativePath: original, sha256: document.sha256,
+                                                 byteCount: document.byteCount, modifiedAt: document.fileModifiedAt)
+            let inverse = try await folder.rename(expected, to: name, folderID: folderID, undo: undo)
             folderWrites += 1
             guard revision == folderRevision, isInLibrary(document), document.relativePath == original else { return false }
             // If this save fails, the next scan finds the same contents under the new name
@@ -1328,7 +1330,9 @@ final class PDFLibraryStore {
             let path = document.relativePath, id = document.id, wasHidden = document.isHidden
             let revision = folderRevision, manager = manager ?? undoManager
             guard let folderID = scannedFolderID else { throw PDFFolder.FolderError.staleFileAction }
-            let trashed = try await folder.trash(relativePath: path, folderID: folderID)
+            let expected = PDFFolder.Fingerprint(relativePath: path, sha256: document.sha256,
+                                                 byteCount: document.byteCount, modifiedAt: document.fileModifiedAt)
+            let trashed = try await folder.trash(expected, folderID: folderID)
             folderWrites += 1
             guard revision == folderRevision, isInLibrary(document), document.relativePath == path else { return false }
             guard commit([document], reloads: false, {
