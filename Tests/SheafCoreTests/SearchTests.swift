@@ -107,6 +107,42 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     #expect(hits.first?.excerpt.contains("Heat pump") == true)
 }
 
+@Test func verifiedPageMatchesLoadOnlyTheExcerptThatWillBeShown() {
+    let first = ExtractedPage(number: 2, text: "An early chapter on apples.")
+    let later = ExtractedPage(number: 9, text: "A chapter on orchards.")
+    let body = item(pages: [first, later, .init(number: 11, text: "Other orchards")])
+    let note = item(context: "My apples", pages: [later])
+    let rejected = item(pages: [later])
+    var keyword = item(pages: [first, later])
+    keyword.automaticTags = ["orchards"]
+    keyword.automaticTagEvidence = [.init(term: "orchards", label: "Orchards", score: 5, pageNumber: 7,
+                                         snippet: "Recommended orchards", source: "text")]
+    let documents = [body, note, rejected, keyword]
+    var reads: [Int] = []
+    let query = "orchards apples orchards"
+    let hits = SearchEngine.search(SearchQuery(query), in: documents, firstPages: { document in
+        var matches = ["orchards": (number: later.number, source: later)]
+        if document.id == body.id || document.id == keyword.id {
+            matches["apples"] = (first.number, first)
+        }
+        return matches
+    }, pageText: { page in
+        reads.append(page.number)
+        return page.text
+    })
+    #expect(reads == [9])
+    #expect(hits.map(\.id) == [keyword.id, note.id, body.id])
+    #expect(hits.map(\.score) == [19, 15, 9])
+    #expect(hits.map(\.pageNumber) == [7, 9, 9])
+    #expect(hits.map(\.excerpt) == ["Recommended orchards", "My apples", later.text])
+    let reference = SearchEngine.search(query, in: documents)
+    #expect(reference.map(\.id) == hits.map(\.id))
+    #expect(reference.map(\.pageNumber) == hits.map(\.pageNumber))
+    #expect(reference.map(\.excerpt) == hits.map(\.excerpt))
+    #expect(reference.map(\.reason) == hits.map(\.reason))
+    #expect(reference.map(\.score) == hits.map(\.score))
+}
+
 @Test func quotedPhraseMustStayTogether() {
     let match = item(context: "Keep the final quote")
     let other = item(context: "Final inspection; preliminary quote")

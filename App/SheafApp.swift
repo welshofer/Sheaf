@@ -100,7 +100,9 @@ struct SheafApp: App {
     }
 
     private func updateLifecycle() {
-        if scenePhase == .active, session == nil { open() }
+        // A successful open already delivers the first activation. Falling
+        // through here starts a second scan and inbox drain on a cold launch.
+        if scenePhase == .active, session == nil { open(); return }
         guard let session else { return }
         if scenePhase == .background {
             session.enteredBackground()

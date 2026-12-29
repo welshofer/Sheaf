@@ -205,6 +205,19 @@ private func file(_ path: String, _ digest: String?, bytes: Int64 = 10) throws -
     #expect(plan.added.count == 1)
 }
 
+@Test func repeatedKnownAndObservedPathsUseTheFirstEntryExactlyOnce() throws {
+    let known = [KnownPDF(id: second, relativePath: "Z.pdf", sha256: digestB),
+                 KnownPDF(id: first, relativePath: "A.pdf", sha256: digestA),
+                 KnownPDF(id: second, relativePath: "A.pdf", sha256: digestB)]
+    let observations = [try file("A.pdf", digestC), try file("A.pdf", digestB)]
+    let complete = PDFLibraryPlan.make(known: known, observed: observations, scanIsComplete: true)
+    #expect(complete.revised == [.init(id: first, file: observations[0])])
+    #expect(complete.added.isEmpty && complete.moved.isEmpty && complete.missing == [second])
+    let partial = PDFLibraryPlan.make(known: known, observed: observations, scanIsComplete: false)
+    #expect(partial.revised == complete.revised && partial.missing.isEmpty && partial.added.isEmpty)
+    #expect(PDFLibraryPlan.make(known: known, observed: [], scanIsComplete: true).missing == [first, second])
+}
+
 @Test func waitingListsOnlyUndownloadedFiles() throws {
     let known = [KnownPDF(id: first, relativePath: "A.pdf", sha256: digestA)]
     let plan = PDFLibraryPlan.make(known: known, observed: [

@@ -995,7 +995,8 @@ enum PDFIndexerChecks {
     }
 
     private static func trigramEvidenceAcrossDocuments(root: URL) async throws {
-        let index = PersistentSearchIndex(url: root.appendingPathComponent("search.sqlite"))
+        let url = root.appendingPathComponent("search.sqlite")
+        let index = PersistentSearchIndex(url: url)
         var metadata: [SearchDocument] = [], reference: [SearchDocument] = []
         var revisions: [UUID: String] = [:]
         for number in 1...64 {
@@ -1015,7 +1016,8 @@ enum PDFIndexerChecks {
             if eligible { pdf.pages = pages }
             reference.append(pdf)
         }
-        for query in ["report", "भारत", "#kept भारत", "\"quick notes\" report", "absent", "भारत appendix", "xy report"] {
+        for query in ["report", "भारत", "#kept भारत", "\"quick notes\" report", "absent", "भारत appendix", "xy report",
+                      "appendix report appendix", "rt appendix", "appendix rt", "book report", "report absent"] {
             let expected = SearchEngine.search(query, in: reference)
             let actual = try await index.search(query, metadata: metadata, expectedRevisions: revisions)
             try require(actual.count == expected.count && zip(actual, expected).allSatisfy { left, right in
@@ -1035,6 +1037,32 @@ enum PDFIndexerChecks {
         let next = try await index.search("#kept भारत", metadata: metadata, expectedRevisions: revisions)
         try require(next.count == 26 && next.allSatisfy { $0.pageNumber == 4 && $0.excerpt.contains("भारत") },
                     "A cancelled query or earlier partial letter lost the next search’s evidence")
+
+        // Commit on a second WAL connection once the revision checks have
+        // finished. A deferred excerpt must still see its original page.
+        let cleared = OSAllocatedUnfairLock<Int32?>(initialState: nil)
+        let inFlight = try await index.search("report", metadata: metadata, expectedRevisions: revisions) { _ in
+            cleared.withLock { result in
+                guard result == nil else { return }
+                var writer: OpaquePointer?
+                defer { sqlite3_close(writer) }
+                result = sqlite3_open_v2(url.path, &writer, SQLITE_OPEN_READWRITE, nil)
+                guard result == SQLITE_OK else { return }
+                result = sqlite3_exec(writer, """
+                    BEGIN IMMEDIATE;
+                    DELETE FROM pages;
+                    DELETE FROM page_keys;
+                    DELETE FROM documents;
+                    COMMIT;
+                    """, nil, nil, nil)
+            }
+        }
+        let expected = SearchEngine.search("report", in: reference)
+        try require(cleared.withLock { $0 } == SQLITE_OK && inFlight.map(\.id) == expected.map(\.id)
+                    && inFlight.map(\.excerpt) == expected.map(\.excerpt),
+                    "A second connection changed the pages of a search already in progress")
+        let following = try await index.search("report", metadata: metadata, expectedRevisions: revisions)
+        try require(following.isEmpty, "The following search reused an earlier SQLite snapshot")
         print("PASS: full-text lookups keep document order, revisions, whole-letter matches and exact original excerpts")
     }
 
@@ -1092,6 +1120,8 @@ enum PDFIndexerChecks {
     }
 
     static func run(root: URL) async throws {
+        try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
+        try await incrementalIndexing(root: root.appendingPathComponent("IncrementalIndexing"))
         try await trigramEvidenceAcrossDocuments(root: root.appendingPathComponent("TrigramSearch"))
         try await shortSearchStopsAtTheFirstPage(root: root.appendingPathComponent("ShortSearch"))
         try await forgottenSearchRows(root: root.appendingPathComponent("ForgetSearch"))
@@ -2574,6 +2604,91 @@ enum PDFIndexerChecks {
         print("PASS: pages already read stay searchable while a PDF is still being read, after a pause and a resume, and a rewritten PDF never shows pages of its earlier contents")
     }
 
+    private static func cacheFileBoundaries(root: URL) async throws {
+        let manager = FileManager.default
+        let cache = PDFLibraryIndexer.searchCacheURL(in: root)
+        let legacy = root.appendingPathComponent("Search.sqlite")
+        let preserved = legacy.appendingPathComponent("Keep.txt")
+        try write("Keep this directory.", to: preserved)
+        let index = PersistentSearchIndex(url: cache, legacyURL: legacy)
+        _ = try await index.revisions()
+        try require(try String(contentsOf: preserved, encoding: .utf8) == "Keep this directory.",
+                    "Cache migration removed a directory at the old database name")
+
+        let other = root.appendingPathComponent("Other")
+        let original = other.appendingPathComponent("Search.sqlite")
+        try write("Unrelated file", to: original)
+        let directory = cache.deletingLastPathComponent()
+        try manager.moveItem(at: directory, to: root.appendingPathComponent("OriginalCache"))
+        try manager.createSymbolicLink(at: directory, withDestinationURL: other)
+        do {
+            try await index.rebuild()
+            throw Failure(description: "Rebuilding followed a redirected search directory")
+        } catch SearchIndexError.unavailable {}
+        try manager.removeItem(at: directory)
+        try manager.createDirectory(at: directory, withIntermediateDirectories: false)
+        for suffix in ["", "-wal", "-shm", "-journal"] {
+            let link = directory.appendingPathComponent("Search.sqlite" + suffix)
+            try manager.createSymbolicLink(at: link, withDestinationURL: original)
+            do {
+                _ = try await index.revisions()
+                throw Failure(description: "Search opened a linked database or sidecar")
+            } catch SearchIndexError.unavailable {}
+            try manager.removeItem(at: link)
+        }
+        try manager.linkItem(at: original, to: cache)
+        do {
+            try await index.rebuild()
+            throw Failure(description: "Search rebuilt a linked cache")
+        } catch SearchIndexError.unavailable {}
+        try manager.removeItem(at: cache)
+        let nested = cache.appendingPathComponent("Keep.txt")
+        try write("Keep this too.", to: nested)
+        do {
+            try await index.rebuild()
+            throw Failure(description: "Search replaced a directory at its database name")
+        } catch SearchIndexError.unavailable {}
+        let pageText = PageTextStore(url: root.appendingPathComponent("PageText.sqlite"))
+        let linked = root.appendingPathComponent("PageText.leased-v2.sqlite")
+        try manager.createSymbolicLink(at: linked, withDestinationURL: original)
+        do {
+            _ = try await pageText.begin(from: nil)
+            throw Failure(description: "Page storage opened a linked database")
+        } catch PageTextError.unavailable {}
+        try require(try String(contentsOf: original, encoding: .utf8) == "Unrelated file" &&
+                    String(contentsOf: nested, encoding: .utf8) == "Keep this too.",
+                    "Search or page storage changed an unrelated file")
+        print("PASS: local text storage rejects links and leaves unexpected directories intact")
+    }
+
+    private static func incrementalIndexing(root: URL) async throws {
+        let files = root.appendingPathComponent("Papers"), library = root.appendingPathComponent("Library")
+        let suite = "Sheaf.IncrementalIndexing." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let count = 32
+        for i in 1...count {
+            try write("Sample \(i)\u{0C}Rockpools near the headland.", to: files.appendingPathComponent("Paper \(i).pdf"))
+        }
+        let (store, indexer) = try open(library, suite: suite)
+        indexer.pause()
+        try require(await store.connectFolder(files) && store.documents.count == count, "Missing indexing fixtures")
+        await indexer.waitUntilIdle()
+        indexer.resume()
+        await indexer.waitUntilIdle()
+        let hits = await indexer.search("rockpools")
+        try require(hits.count == count && hits.allSatisfy { $0.pageNumber == 2 } &&
+                    store.documents.allSatisfy(\.hasCurrentInsights), "Incremental indexing lost pages or keywords")
+        try require(indexer.searchRevisionChecks <= count * 2 && indexer.queueRecordChecks <= count * 6,
+                    "Indexing repeatedly scanned the catalog: \(indexer.searchRevisionChecks) revisions, \(indexer.queueRecordChecks) queue checks")
+        let builds = indexer.searchCatalogBuilds
+        indexer.releaseMemory()
+        let restored = await indexer.search("rockpools")
+        try require(indexer.searchCatalogBuilds == builds + 1 && hits.map(\.id) == restored.map(\.id) &&
+                    restored.allSatisfy { $0.pageNumber == 2 }, "Releasing search memory changed page matches")
+        print("PASS: \(count) PDFs indexed with \(indexer.searchRevisionChecks) revision and \(indexer.queueRecordChecks) queue checks")
+        await indexer.stop()
+    }
+
     /// The search cache cannot be opened for a moment at launch, as when the disk is full. With
     /// reading paused nothing rebuilds it, so it must be read again once it can be: a search
     /// that finds every page must not go on saying that search is still being prepared.
@@ -2639,6 +2754,24 @@ enum PDFIndexerChecks {
         let after = await indexer.search("cordgrass")
         try require(indexer.searchCacheMissingCount == 0 && after.count == read && after.allSatisfy { $0.pageNumber == 2 },
                     "Resuming after a failed read of the search cache lost page hits: \(after), \(indexer.searchCacheMissingCount) missing")
+        await indexer.stop()
+
+        // The same failure with indexing enabled must not unlink a healthy
+        // database, even though its parent directory is still writable.
+        let original = try FileManager.default.attributesOfItem(atPath: cache)[.systemFileNumber] as? NSNumber
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: cache)
+        (store, indexer) = try open(library, suite: suite)
+        indexer.start()
+        await indexer.waitUntilIdle()
+        let current = try FileManager.default.attributesOfItem(atPath: cache)[.systemFileNumber] as? NSNumber
+        try require(original != nil && current == original && !FileManager.default.isReadableFile(atPath: cache)
+                    && indexer.searchIndexError != nil, "Indexing replaced a temporarily unreadable search cache")
+        try FileManager.default.setAttributes([.posixPermissions: permissions], ofItemAtPath: cache)
+        indexer.start()
+        await indexer.waitUntilIdle()
+        let restored = await indexer.search("cordgrass")
+        try require(indexer.searchIndexError == nil && indexer.searchCacheMissingCount == 0 && restored.count == read &&
+                    restored.allSatisfy { $0.pageNumber == 2 }, "Temporary cache failure did not recover in place")
         await indexer.stop()
         print("PASS: a search cache that could not be read once is read again, so a paused library stops counting PDFs as missing from it once search finds their pages")
     }
