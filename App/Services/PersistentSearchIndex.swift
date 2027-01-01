@@ -252,6 +252,7 @@ actor PersistentSearchIndex {
             ? "INSERT OR IGNORE INTO query_scope(document) VALUES(?)"
             : "INSERT OR IGNORE INTO query_scope(document) SELECT id FROM documents WHERE id=? AND revision=?")
         defer { sqlite3_finalize(insert) }
+        var scopedCount = 0
         for document in metadata {
             try Task.checkCancellation()
             sqlite3_reset(insert); sqlite3_clear_bindings(insert)
@@ -264,6 +265,8 @@ actor PersistentSearchIndex {
                 }
             }
             try requireDone(sqlite3_step(insert))
+            // Stale and duplicate IDs add no row to the scope.
+            scopedCount += Int(sqlite3_changes(db))
         }
         // This actor method never suspends. Each invocation installs its own handler,
         // observing only the currently executing Swift task, and removes it before
@@ -281,7 +284,7 @@ actor PersistentSearchIndex {
             withExtendedLifetime(progress) { }
         }
         var matches: PageMatches = [:]
-        for term in Set(terms) {
+        termLoop: for term in Set(terms) {
             try Task.checkCancellation()
             if term.count < 3 {
                 try shortMatches(term, into: &matches)
@@ -310,6 +313,9 @@ actor PersistentSearchIndex {
                     if try pageColumn(body, row: row).contains(term) {
                         foundDocuments.insert(id)
                         matches[id, default: [:]][term] = (Int(sqlite3_column_int64(statement, 1)), row)
+                        // Rows are in page order. Once every scoped PDF has a verified
+                        // match, no later row can change this term's evidence.
+                        if foundDocuments.count == scopedCount { continue termLoop }
                     }
                 }
                 status = sqlite3_step(statement)

@@ -1117,6 +1117,24 @@ enum PDFIndexerChecks {
         try require(again.count == 1 && again[0].id == pdf.id && again[0].pageNumber == 1,
                     "Cancellation or another short term lost the first matching page")
         print("PASS: short searches stop at the first eligible page, preserve earlier caches and survive cancellation")
+
+        // A common trigram has the same candidate pages in both searches. Only a
+        // current second PDF without a match should require stepping through all rows.
+        let other = SearchDocument(id: UUID(), title: "Letter", context: "", tags: [],
+                                   kind: .pdf, pages: [], capturedAt: .now)
+        try await cache.update(id: other.id, revision: "two",
+            encodedPages: JSONEncoder().encode([ExtractedPage(number: 1, text: "A letter")]))
+        let scoped = OSAllocatedUnfairLock(initialState: 0), all = OSAllocatedUnfairLock(initialState: 0)
+        let limited = try await cache.search("notes", metadata: [pdf, other],
+            expectedRevisions: [pdf.id: "one", other.id: "stale"]) { _ in scoped.withLock { $0 += 1 } }
+        let exhaustive = try await cache.search("notes", metadata: [pdf, other],
+            expectedRevisions: [pdf.id: "one", other.id: "two"]) { _ in all.withLock { $0 += 1 } }
+        try require([limited, exhaustive].allSatisfy {
+            $0.count == 1 && $0.first?.id == pdf.id && $0.first?.pageNumber == 1 && $0.first?.excerpt == "xy 日本 notes 1"
+        }, "A common term changed its first page or excerpt with the revision scope")
+        let scopedWork = scoped.withLock { $0 }, fullWork = all.withLock { $0 }
+        try require(scopedWork < fullWork, "Full-text search kept stepping after all matches: \(scopedWork) vs \(fullWork)")
+        print("PASS: a common term stops after the first verified page for every eligible PDF")
     }
 
     static func run(root: URL) async throws {
