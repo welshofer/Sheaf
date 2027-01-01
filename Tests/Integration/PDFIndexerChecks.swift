@@ -133,7 +133,13 @@ enum PDFIndexerChecks {
                 throw Failure(description: "Resumed after a missing page with \(fault)")
             } catch PageTextError.invalidCheckpoint {}
             let reader = try PageTextReader(source)
-            let first = try reader.page(1), last = try reader.page(3)
+            let first = try reader.page(1)
+            do {
+                _ = try reader.page(2)
+                throw Failure(description: "A missing page returned a row from a previous lookup")
+            } catch PageTextError.invalidCheckpoint {}
+            let last = try reader.page(3), again = try reader.page(1)
+            try require(first == again && last.number == 3, "A failed lookup affected later reads")
             try require(try count(database, "revisions") == revisions && count(database, "pages") == 3 &&
                         first.text == "Page 1" && last.text == "Page 3", "An incomplete copy left changes")
         }
