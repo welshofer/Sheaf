@@ -283,7 +283,10 @@ actor PersistentSearchIndex {
             withExtendedLifetime(progress) { }
         }
         var matches: PageMatches = [:]
-        termLoop: for term in Set(terms) {
+        // Stale or unread PDFs can still match on metadata, but no page can
+        // contribute when the revision checks left the scope empty.
+        let pageTerms: Set<String> = scopedCount == 0 ? [] : Set(terms)
+        termLoop: for term in pageTerms {
             try Task.checkCancellation()
             if term.count < 3 {
                 try shortMatches(term, into: &matches)
