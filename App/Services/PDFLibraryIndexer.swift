@@ -139,7 +139,8 @@ final class PDFLibraryIndexer {
 
         init?(_ value: Any?) {
             guard let values = value as? [String: Any], let id = (values["id"] as? String).flatMap(UUID.init(uuidString:)),
-                  let sha256 = values["sha256"] as? String else { return nil }
+                  let sha256 = values["sha256"] as? String,
+                  values["textRevision"] == nil || values["textRevision"] is String else { return nil }
             self.id = id; self.sha256 = sha256; textRevision = values["textRevision"] as? String
         }
 
@@ -473,12 +474,17 @@ final class PDFLibraryIndexer {
         guard let marker = ReadingMarker(value) else { return }
         var counts = preferences.dictionary(forKey: Self.interruptedReadsKey) ?? [:]
         let earlier = counts[marker.id.uuidString]
-        let count = (ReadingMarker(earlier) == marker ? ((earlier as? [String: Any])?["count"] as? Int ?? 0) : 0) + 1
+        // Only the first and second interruptions matter. A saved counter can overflow
+        // on addition, and a preferences Boolean also bridges to an integer.
+        let previous = (earlier as? [String: Any])?["count"] as? NSNumber
+        let repeated = ReadingMarker(earlier) == marker && previous.map {
+            CFGetTypeID($0) == CFNumberGetTypeID() && !CFNumberIsFloatType($0) && $0.int64Value > 0
+        } == true
         var entry = marker.values
-        entry["count"] = count
+        entry["count"] = repeated ? 2 : 1
         counts[marker.id.uuidString] = entry
         preferences.set(counts, forKey: Self.interruptedReadsKey)
-        guard count >= 2, let document = store.document(marker.id), ReadingMarker(document) == marker,
+        guard repeated, let document = store.document(marker.id), ReadingMarker(document) == marker,
               [.queued, .indexing].contains(document.processingState) else { return }
         _ = store.saveProcessing {
             document.processingState = .failed

@@ -1337,6 +1337,7 @@ enum PDFIndexerChecks {
         try await phraseFoundAcrossLineBreak(root: root.appendingPathComponent("WrappedPhrase"))
         try await curlyQuotesFoundThroughTheCache(root: root.appendingPathComponent("CurlyQuotes"))
         try await cacheFindsAWordPastAPageThatAddsAVowelSign(root: root.appendingPathComponent("VowelSigns"))
+        try await damagedInterruptionCounts(root: root.appendingPathComponent("DamagedCounts"))
         try await readingThatEndsTheAppTwiceSetsThePDFAside(root: root.appendingPathComponent("InterruptedRead"))
         try await searchSaysWhenItsCacheIsBeingPrepared(root: root.appendingPathComponent("EmptiedSearchCache"))
         try await searchCacheIsReadAgainAfterAFailedRead(root: root.appendingPathComponent("UnreadableSearchCache"))
@@ -3537,6 +3538,49 @@ enum PDFIndexerChecks {
             return try await FixtureExtractor().extract(url: url, kind: kind, startingAt: startingAt,
                                                          indexedTextBytes: indexedTextBytes)
         }
+    }
+
+    private static func damagedInterruptionCounts(root: URL) async throws {
+        let suite = "Sheaf.InterruptionCounts." + UUID().uuidString
+        let preferences = UserDefaults(suiteName: suite)!
+        defer { preferences.removePersistentDomain(forName: suite) }
+        // No folder is connected, so a first interruption leaves the PDF waiting.
+        let store = try PDFLibraryStore(storageDirectory: root)
+        let file = try PDFFileObservation(relativePath: "Paper.pdf", sha256: String(repeating: "a", count: 64), byteCount: 5)
+        store.reconcile(observed: [file], scanIsComplete: true)
+        guard let book = store.documents.first else { throw Failure(description: "Missing interrupted PDF") }
+        let key = book.id.uuidString, counts = "sheafInterruptedReads", current = "sheafReadingNow"
+
+        func check(_ prior: Any, revision: Any? = nil, repeated: Bool = false) async throws {
+            let indexer = PDFLibraryIndexer(store: store, storageDirectory: root,
+                workBudget: BackgroundWorkBudget(monitorsSystem: false), preferences: preferences)
+            indexer.pause()
+            indexer.retry(book)
+            indexer.markReading(book)
+            guard var earlier = preferences.dictionary(forKey: current) else {
+                throw Failure(description: "Missing interruption marker")
+            }
+            earlier["count"] = prior
+            earlier["textRevision"] = revision
+            preferences.set([key: earlier], forKey: counts)
+            indexer.resume()
+            await indexer.waitUntilIdle()
+            let entry = preferences.dictionary(forKey: counts)?[key] as? [String: Any]
+            try require(entry?["count"] as? Int == (repeated ? 2 : 1) &&
+                        book.processingState == (repeated ? .failed : .queued) && preferences.object(forKey: current) == nil,
+                        "Incorrect recovery for count \(prior), revision \(String(describing: revision))")
+            await indexer.stop()
+        }
+
+        try await check(Int.max, repeated: true)
+        try await check(Int.min)
+        try await check(true)
+        try await check(1.5)
+        try await check("1")
+        try await check(1, revision: false)
+        try await check(1, revision: "different batch")
+        try await check(1, repeated: true)
+        print("PASS: interrupted reading counts saturate at two and malformed preferences cannot claim a second failure")
     }
 
     /// A process that ends while reading a PDF leaves the reading marker behind. The check
