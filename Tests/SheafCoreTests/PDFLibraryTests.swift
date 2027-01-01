@@ -143,6 +143,30 @@ private func file(_ path: String, _ digest: String?, bytes: Int64 = 10) throws -
     #expect(plan.moved.isEmpty && plan.missing.isEmpty)
 }
 
+@Test func partialScanDefersEveryPossibleMoveButNotACopyOfAnAlreadyMatchedEntry() throws {
+    let known = [KnownPDF(id: first, relativePath: "Original.pdf", sha256: digestA),
+                 KnownPDF(id: second, relativePath: "Unseen.pdf", sha256: digestB)]
+    let observed = try [
+        file("New/Z.pdf", digestB), file("Original.pdf", digestC), file("Copy.pdf", digestA),
+        file("Cloud.pdf", nil), file("New/A.pdf", digestB),
+        PDFFileObservation(relativePath: "Unread.pdf", sha256: nil, byteCount: 10, isDownloaded: true)
+    ]
+
+    let partial = PDFLibraryPlan.make(known: known, observed: observed, scanIsComplete: false)
+    #expect(partial.revised == [.init(id: first, file: observed[1])])
+    #expect(partial.added == [observed[2]])
+    #expect(partial.waiting == ["Cloud.pdf", "New/A.pdf", "New/Z.pdf", "Unread.pdf"])
+    #expect(partial.notDownloaded == ["Cloud.pdf"])
+    #expect(partial.moved.isEmpty && partial.missing.isEmpty)
+
+    let full = PDFLibraryPlan.make(known: known, observed: observed, scanIsComplete: true)
+    #expect(full.revised == partial.revised)
+    #expect(full.moved == [.init(id: second, file: observed[4])])
+    #expect(full.added == [observed[2], observed[0]])
+    #expect(full.waiting == ["Cloud.pdf", "Unread.pdf"] && full.notDownloaded == ["Cloud.pdf"])
+    #expect(full.missing.isEmpty)
+}
+
 @Test func aMissingEntryIsReclaimedWhenItsFileReturnsAnywhere() throws {
     let known = [KnownPDF(id: first, relativePath: "A.pdf", sha256: digestA)]
     let samePath = PDFLibraryPlan.make(known: known, observed: [try file("A.pdf", digestA)], scanIsComplete: true)

@@ -157,10 +157,18 @@ public struct PDFLibraryPlan: Equatable, Sendable {
             return plan
         }
         var absentByDigest: [String: [Int]] = [:]
-        // Put the earliest path last in each group. Consuming a match then
-        // removes one element without copying every remaining duplicate.
-        for index in unmatched.values.sorted(by: { known[$0].relativePath > known[$1].relativePath }) {
-            absentByDigest[known[index].sha256, default: []].append(index)
+        let possibleMoves: Set<String>
+        if scanIsComplete {
+            possibleMoves = []
+            // Put the earliest path last in each group. Consuming a match then
+            // removes one element without copying every remaining duplicate.
+            for index in unmatched.values.sorted(by: { known[$0].relativePath > known[$1].relativePath }) {
+                absentByDigest[known[index].sha256, default: []].append(index)
+            }
+        } else {
+            // A partial scan cannot pair moves. Every new copy of an unmatched
+            // digest must wait, so neither path order nor multiplicity matters.
+            possibleMoves = Set(unmatched.values.lazy.map { known[$0].sha256 })
         }
         // The sizes of new paths whose contents could not be read. Zero is left out: a scan
         // records zero for a file whose size it does not know, such as an older system's
@@ -171,13 +179,16 @@ public struct PDFLibraryPlan: Equatable, Sendable {
             guard let digest = file.sha256 else {
                 plan.waiting.append(file.relativePath)
                 if !file.isDownloaded { plan.notDownloaded.append(file.relativePath) }
-                if file.byteCount > 0 { unreadSizes.insert(file.byteCount) }
+                if scanIsComplete, file.byteCount > 0 { unreadSizes.insert(file.byteCount) }
+                continue
+            }
+            if possibleMoves.contains(digest) {
+                plan.waiting.append(file.relativePath)
                 continue
             }
             guard let index = absentByDigest[digest]?.last else {
                 plan.added.append(file); continue
             }
-            guard scanIsComplete else { plan.waiting.append(file.relativePath); continue }
             absentByDigest[digest]?.removeLast()
             plan.moved.append(.init(id: known[index].id, file: file))
         }
