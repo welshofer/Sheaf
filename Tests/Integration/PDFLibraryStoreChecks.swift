@@ -581,6 +581,9 @@ private enum LibraryBeforePassages {
             try require(offered == wanted,
                         "\"\(query)\" was completed with \(offered.map(\.completion)), where counting for it gives \(wanted.map(\.completion))")
         }
+        let narrowed = store.tagCompletions(for: "#TÁXES #\"tax returns\" #ta")
+        try require(narrowed.map(\.tag) == ["tables", "talks", "tariffs"] && store.tagIndexBuildCount == reads + 1,
+                    "Active filters took a tag slot or made the store recount the library")
         let everyTag = store.tagCompletions(for: "#").count
         try require(everyTag == 8 && store.tagIndexBuildCount == reads + 1,
                     "Ten shown tags gave \"#\" \(everyTag) completions, or the tags were read again: \(store.tagIndexBuildCount - reads) reads")

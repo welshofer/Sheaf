@@ -172,6 +172,7 @@ public enum SearchSuggestions {
 
     /// The tags that begin with the #word the text ends in, most used first and then by name.
     /// `tags` is every tag of every PDF, repeats included; they are how use is counted.
+    /// Tags already filtering the query do not take up a slot.
     /// Nothing is offered when the text does not end in a #word, when that word is quoted,
     /// or when it already names a tag in full and no longer tag begins with it.
     public static func tagCompletions(for query: String, tags: [String], limit: Int = 8) -> [TagCompletion] {
@@ -189,15 +190,19 @@ public enum SearchSuggestions {
         let head = String(query[..<wordStart])
         // The final space can be inside a phrase or a quoted tag still being
         // typed. Only the parser knows which kind of quote closes it.
-        if head.contains(where: SearchEngine.phraseQuotes.contains) {
-            guard let token = SearchEngine.queryTokens(query).last, !token.isQuoted,
+        var active = Set<String>()
+        if !head.isEmpty {
+            let tokens = SearchEngine.queryTokens(query)
+            guard let token = tokens.last, !token.isQuoted,
                   token.isTagFilter, token.range == wordStart..<query.endIndex else { return [] }
+            for earlier in tokens.dropLast() where earlier.isTagFilter {
+                active.insert(String(earlier.value.dropFirst()))
+            }
         }
         let prefix = SearchEngine.normalize(String(word.dropFirst()))
         var result: [TagCompletion] = []
         for use in counts().uses where use.key != prefix && use.key.hasPrefix(prefix) {
-            // Skip tags that cannot be quoted, without using up a slot.
-            guard let filter = SearchQuery.tagFilter(for: use.tag) else { continue }
+            guard !active.contains(use.key), let filter = SearchQuery.tagFilter(for: use.tag) else { continue }
             result.append(TagCompletion(tag: use.tag, completion: head + filter + " "))
             if result.count == limit { break }
         }
