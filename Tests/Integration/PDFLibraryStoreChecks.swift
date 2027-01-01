@@ -1666,7 +1666,21 @@ private enum LibraryBeforePassages {
                     export.collections.filter(\.archived).map(\.name) == ["Shelf 2"], "Export changed membership order")
         let reopened = try PDFLibraryStore(storageDirectory: directory)
         try require(try reopened.exportMetadata(at: day).encoded() == export.encoded(), "Collection order changed on reopen")
-        print("PASS: exported memberships keep localized order and archived names across launches")
+        let original = reopened.collections
+        try reopened.refresh()
+        try require(original.count == names.count && reopened.collections.map(\.name) == expected &&
+                    zip(original, reopened.collections).allSatisfy { $0 === $1 }, "Reload changed collection order or identity")
+        guard let shelf = original.first(where: { $0.name == "Shelf 10" }) else {
+            throw Failure(description: "Collection to rename missing")
+        }
+        let renamed = names.map { $0 == "Shelf 10" ? "Shelf 1" : $0 }
+        try require(reopened.renameCollection(shelf, to: "Shelf 1") &&
+                    reopened.collections.map(\.name) == renamed.sorted { $0.localizedStandardCompare($1) == .orderedAscending } &&
+                    reopened.collections.filter(\.isArchived).map(\.name) == ["Shelf 2"], "Reload ignored a collection rename")
+        let ids = [UUID(), UUID()].sorted { $0.uuidString < $1.uuidString }
+        try require(PDFLibraryStore.collectionOrder(of: [("Shelf", ids[1]), ("Shelf", ids[0])]) == [1, 0],
+                    "A tie in collection names ignored UUID order")
+        print("PASS: collections and exported memberships keep localized order and archived names across launches")
     }
 
     @MainActor private static func customTitleMatchesFilename(_ directory: URL) throws {
