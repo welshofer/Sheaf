@@ -108,7 +108,7 @@ actor LibraryIntelligence: InsightAnalyzing {
             let reader = try PageTextReader(snapshot)
             let result = try KeywordExtractor.extract(originalSHA256: digest, filename: filename,
                 totalPages: snapshot.count, hasText: snapshot.textBytes > 0) { try reader.page($0 + 1) }
-            try result.validate(originalSHA256: digest, totalPages: snapshot.count) { try reader.page($0).text }
+            try reader.validate(result, originalSHA256: digest)
             return result
         }
     }
