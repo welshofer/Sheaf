@@ -124,6 +124,26 @@ private func file(_ path: String, _ digest: String?, bytes: Int64 = 10) throws -
     #expect(partial.isEmpty && partial.waiting == observed.map(\.relativePath))
 }
 
+@Test func mixedMovesKeepMissingRecordsInPathOrderAndRespectUnreadSizes() throws {
+    let records = ["Z", "B", "Q", "A", "E", "C", "K"].map { name in
+        KnownPDF(id: UUID(), relativePath: name + ".pdf", sha256: ["A", "E", "Z"].contains(name) ? digestA : digestB,
+                 byteCount: name == "Q" ? 77 : 10)
+    }
+    let observed = try [file("New/B.pdf", digestB), file("New/A.pdf", digestA), file("Cloud.pdf", nil, bytes: 77),
+                        file("K.pdf", digestB), file("Other.pdf", digestC)]
+    let full = PDFLibraryPlan.make(known: records, observed: observed, scanIsComplete: true)
+    #expect(full.moved.map(\.id) == [records[3].id, records[1].id]) // A, B
+    #expect(full.missing == [records[5].id, records[4].id, records[0].id]) // C, E, Z
+    #expect(full.present == [observed[3]] && full.added == [observed[4]])
+    #expect(full.waiting == ["Cloud.pdf"] && full.notDownloaded == ["Cloud.pdf"])
+    #expect(full == PDFLibraryPlan.make(known: records.reversed(), observed: observed.reversed(), scanIsComplete: true))
+
+    let partial = PDFLibraryPlan.make(known: records, observed: observed, scanIsComplete: false)
+    #expect(partial.missing.isEmpty && partial.moved.isEmpty)
+    #expect(partial.waiting == ["Cloud.pdf", "New/A.pdf", "New/B.pdf"])
+    #expect(partial.present == full.present && partial.added == full.added)
+}
+
 @Test func aFileThatIsGoneIsReportedMissingOnlyByACompleteScan() throws {
     let known = [KnownPDF(id: first, relativePath: "A.pdf", sha256: digestA),
                  KnownPDF(id: second, relativePath: "B.pdf", sha256: digestB)]
