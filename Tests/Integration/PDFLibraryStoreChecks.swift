@@ -2345,6 +2345,14 @@ private enum LibraryBeforePassages {
                                        (isHidden: true, isMissing: false, byteCount: 200),
                                        (isHidden: false, isMissing: true, byteCount: 300)])
         try require(totals.shown == 2 && totals.hidden == 1 && totals.bytes == 300, "The library's totals are \(totals)")
+        let boundary = PDFLibraryTotals([(isHidden: false, isMissing: false, byteCount: Int64.max - 1),
+                                         (true, false, 1), (true, true, .max), (false, false, .min)])
+        try require(boundary.bytes == .max && boundary.shown == 2 && boundary.hidden == 2,
+                    "An exact library total or a filtered size was lost at the limit")
+        let damaged = PDFLibraryTotals([(isHidden: true, isMissing: false, byteCount: Int64.max),
+                                        (false, false, 1), (true, false, 42), (false, true, 10)])
+        try require(damaged.bytes == 0 && damaged.shown == 2 && damaged.hidden == 2,
+                    "A damaged total left a partial size or stopped counting PDFs")
         print("PASS: an export is named for its day, and the library's totals count hidden PDFs apart and no missing file's size")
     }
 
