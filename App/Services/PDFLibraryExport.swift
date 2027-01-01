@@ -273,14 +273,18 @@ struct PDFLibraryTotals: Equatable, Sendable {
     /// PDFs that are not hidden, whether or not their file is still in the folder.
     var shown = 0
     var hidden = 0
-    /// The size of the files still in the folder, hidden ones included.
+    /// The size of files still in the folder, including hidden ones. Zero
+    /// also leaves the size out of Settings if the total cannot be represented.
     var bytes: Int64 = 0
 
     /// One PDF: whether it is hidden, whether its file is gone, and its size.
     init(_ documents: some Sequence<(isHidden: Bool, isMissing: Bool, byteCount: Int64)>) {
+        var overflowed = false
         for document in documents {
             if document.isHidden { hidden += 1 } else { shown += 1 }
-            if !document.isMissing { bytes += max(0, document.byteCount) }
+            guard !document.isMissing, !overflowed else { continue }
+            (bytes, overflowed) = bytes.addingReportingOverflow(max(0, document.byteCount))
         }
+        if overflowed { bytes = 0 }
     }
 }
