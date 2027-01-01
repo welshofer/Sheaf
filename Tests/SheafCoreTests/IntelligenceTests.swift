@@ -93,6 +93,17 @@ private let insightDigest = String(repeating: "a", count: 64)
     #expect(result.keywords.allSatisfy { $0.pageNumber == 1 && line.contains($0.snippet) })
 }
 
+@Test func keywordTokensKeepAcronymCaseAndAccentsAtWordBoundaries() throws {
+    let page = ExtractedPage(number: 1, text: "ML. Café. café. Cafe\u{301}. ML")
+    let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Guide.pdf", pages: [page])
+    try result.validate(originalSHA256: insightDigest, pages: [page])
+    #expect(result.keywords.contains { $0.term == "machine learning" && $0.pageNumber == 1 })
+    #expect(result.keywords.contains { $0.term == "cafe" && $0.label == "Café" && $0.snippet == page.text })
+    let lowercase = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Guide.pdf",
+                                                  pages: [.init(number: 1, text: "ml. ml. ml")])
+    #expect(!lowercase.keywords.contains { $0.term == "machine learning" })
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)

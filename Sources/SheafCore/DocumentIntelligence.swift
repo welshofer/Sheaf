@@ -246,14 +246,19 @@ public enum KeywordExtractor {
                 if start == nil { start = index }
             } else if let lower = start {
                 let raw = String(text[lower..<index])
-                tokens.append(Token(raw: raw, normalized: normalize(raw), range: lower..<index)); start = nil
+                tokens.append(Token(raw: raw, normalized: normalizedToken(raw), range: lower..<index)); start = nil
             }
         }
         if let start {
             let raw = String(text[start...])
-            tokens.append(Token(raw: raw, normalized: normalize(raw), range: start..<text.endIndex))
+            tokens.append(Token(raw: raw, normalized: normalizedToken(raw), range: start..<text.endIndex))
         }
         return tokens
+    }
+    private static func normalizedToken(_ word: String) -> String {
+        // The tokenizer passes only letters. Keep raw spelling for acronym checks.
+        if word.utf8.allSatisfy({ $0 < 128 }) { return word.lowercased() }
+        return normalize(word)
     }
     private static func normalize(_ value: String) -> String {
         value.folding(options: [.caseInsensitive, .diacriticInsensitive], locale: SearchEngine.posixLocale).lowercased()
