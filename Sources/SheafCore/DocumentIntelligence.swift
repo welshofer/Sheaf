@@ -429,20 +429,30 @@ public enum LibraryOrganizer {
             }
         }
         let count = max(documents.count, 1)
-        var topics = postings.compactMap { term, entries -> SmartCollection? in
+        let topics = try postings.compactMap { term, entries -> (topic: SmartCollection, weight: Double)? in
+            try Task.checkCancellation()
             guard entries.count >= 2 else { return nil }
             // Generic vocabulary shared by almost everything is poor organization.
             if count >= 3 && Double(entries.count) / Double(count) > 0.85 { return nil }
-            let ordered = entries.sorted { $0.0.uuidString < $1.0.uuidString }
-            return SmartCollection(id: term, name: ordered[0].1.label,
-                                   members: Dictionary(ordered, uniquingKeysWith: { first, _ in first }))
+            let ordered = entries.sorted { $0.0 < $1.0 }
+            // Sum in document order. Dictionary iteration can round equal scores
+            // differently, changing which overlapping topic wins a tie.
+            var members: [UUID: KeywordEvidence] = [:]
+            var total = 0.0
+            for (id, evidence) in ordered where members[id] == nil {
+                members[id] = evidence
+                total += evidence.score
+            }
+            let topic = SmartCollection(id: term, name: ordered[0].1.label, members: members)
+            let average = total / Double(members.count)
+            let weight = log(1 + Double(members.count)) * average * (term.contains(" ") ? 1.2 : 1)
+            return (topic, weight)
         }.sorted { left, right in
-            let a = topicWeight(left), b = topicWeight(right)
-            return a == b ? left.id < right.id : a > b
+            left.weight == right.weight ? left.topic.id < right.topic.id : left.weight > right.weight
         }
         // Keep overlapping topics, but collapse near-identical groupings with redundant labels.
         var selected: [SmartCollection] = []
-        for topic in topics {
+        for (topic, _) in topics {
             let members = Set(topic.members.keys)
             let redundant = selected.contains { previous in
                 let other = Set(previous.members.keys)
@@ -452,13 +462,7 @@ public enum LibraryOrganizer {
             if !redundant { selected.append(topic) }
             if selected.count == 24 { break }
         }
-        topics = selected
         try Task.checkCancellation()
-        return LibraryOrganization(collections: topics, keywords: keywords, postings: postings, documentCount: count)
-    }
-
-    private static func topicWeight(_ topic: SmartCollection) -> Double {
-        let average = topic.members.values.reduce(0) { $0 + $1.score } / Double(topic.members.count)
-        return log(1 + Double(topic.members.count)) * average * (topic.id.contains(" ") ? 1.2 : 1)
+        return LibraryOrganization(collections: selected, keywords: keywords, postings: postings, documentCount: count)
     }
 }
