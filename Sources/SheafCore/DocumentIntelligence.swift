@@ -453,11 +453,15 @@ public enum LibraryOrganizer {
         // Keep overlapping topics, but collapse near-identical groupings with redundant labels.
         var selected: [SmartCollection] = []
         for (topic, _) in topics {
-            let members = Set(topic.members.keys)
+            try Task.checkCancellation()
             let redundant = selected.contains { previous in
-                let other = Set(previous.members.keys)
-                let overlap = Double(members.intersection(other).count) / Double(members.union(other).count)
-                return overlap >= 0.9 && (topic.id.contains(previous.id) || previous.id.contains(topic.id))
+                guard topic.id.contains(previous.id) || previous.id.contains(topic.id) else { return false }
+                let (smaller, larger) = topic.members.count <= previous.members.count
+                    ? (topic.members, previous.members) : (previous.members, topic.members)
+                var shared = 0
+                for id in smaller.keys where larger.index(forKey: id) != nil { shared += 1 }
+                let unionCount = larger.count + (smaller.count - shared)
+                return Double(shared) / Double(unionCount) >= 0.9
             }
             if !redundant { selected.append(topic) }
             if selected.count == 24 { break }
