@@ -949,15 +949,15 @@ final class PDFLibraryStore {
     /// the user wrote them. No PDF contents and no absolute paths are included.
     func exportMetadata(at date: Date = .now) -> PDFLibraryExport {
         let names = Dictionary(collections.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
-        let pdfs = documents
-            .sorted { $0.relativePath != $1.relativePath ? $0.relativePath < $1.relativePath : $0.sha256 < $1.sha256 }
-            .map { record in
-                PDFLibraryExport.PDFEntry(
-                    sha256: record.sha256, relativePath: record.relativePath,
-                    title: record.titleIsCustom ? record.title : nil, notes: record.context, tags: record.tags,
-                    collections: record.collectionIDs.compactMap { names[$0] }
-                        .sorted { $0.localizedStandardCompare($1) == .orderedAscending })
-            }
+        // Sort the snapshots so comparisons never reread SwiftData fields.
+        var pdfs = documents.map { record in
+            PDFLibraryExport.PDFEntry(
+                sha256: record.sha256, relativePath: record.relativePath,
+                title: record.titleIsCustom ? record.title : nil, notes: record.context, tags: record.tags,
+                collections: record.collectionIDs.compactMap { names[$0] }
+                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+        }
+        pdfs.sort { $0.relativePath != $1.relativePath ? $0.relativePath < $1.relativePath : $0.sha256 < $1.sha256 }
         return PDFLibraryExport(exportedAt: date,
                                 collections: collections.map { .init(name: $0.name, archived: $0.isArchived) },
                                 pdfs: pdfs)
