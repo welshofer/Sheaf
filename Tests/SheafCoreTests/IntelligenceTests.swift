@@ -65,6 +65,22 @@ private let insightDigest = String(repeating: "a", count: 64)
     }
 }
 
+@Test func relatedRankingChecksEligibilityBeforeChoosingSixWinners() throws {
+    let single = KeywordEvidence(term: "water", label: "Water", score: 100, pageNumber: 1, snippet: "water", source: "text")
+    let phrase = KeywordEvidence(term: "river delta", label: "River delta", score: 9, pageNumber: 2,
+                                 snippet: "river delta", source: "text")
+    let documents = (0..<15).map { n -> InsightDocument in
+        let terms = n == 0 ? [single, phrase] : (n < 8 ? [single] : [phrase])
+        return InsightDocument(id: UUID(), insights: DocumentInsights(originalSHA256: insightDigest,
+            keywords: terms, sampledPages: 2, totalPages: 2))
+    }
+    let ranking = try LibraryOrganizer.organize(documents).relatedDocuments(to: documents[0].id)
+    let expected = documents[8...].map(\.id).sorted { $0.uuidString < $1.uuidString }
+    #expect(ranking.candidateVisits == 14)
+    #expect(ranking.documents.map(\.id) == Array(expected.prefix(6)))
+    #expect(ranking.documents.allSatisfy { $0.evidence == phrase })
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)
