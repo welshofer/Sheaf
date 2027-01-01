@@ -396,16 +396,26 @@ public struct LibraryOrganization: Sendable {
                 matches[id, default: []].append(evidence)
             }
         }
-        let related = scores.compactMap { id, score -> RelatedDocument? in
+        // Multiple matches always qualify. With one match there is no evidence
+        // ordering to resolve, so we can select the six winners before sorting quotes.
+        var winners: [(id: UUID, score: Double)] = []
+        for (id, score) in scores {
+            try Task.checkCancellation()
+            guard let entries = matches[id], let only = entries.first,
+                  entries.count >= 2 || (only.score >= 9 && only.term.split(separator: " ").count >= 2) else { continue }
+            let position = winners.firstIndex { score == $0.score ? id < $0.id : score > $0.score } ?? winners.count
+            guard position < 6 else { continue }
+            winners.insert((id, score), at: position)
+            if winners.count > 6 { winners.removeLast() }
+        }
+        let related = winners.compactMap { id, score -> RelatedDocument? in
             guard let evidence = matches[id]?.sorted(by: {
                 if ($0.pageNumber != nil) != ($1.pageNumber != nil) { return $0.pageNumber != nil }
                 return $0.score == $1.score ? $0.term < $1.term : $0.score > $1.score
-            }),
-                  let first = evidence.first,
-                  evidence.count >= 2 || (first.score >= 9 && first.term.split(separator: " ").count >= 2) else { return nil }
-            return RelatedDocument(id: id, sharedKeywords: Array(evidence.prefix(3).map(\.label)), evidence: first, score: score)
-        }.sorted { $0.score == $1.score ? $0.id.uuidString < $1.id.uuidString : $0.score > $1.score }
-        return RelatedDocumentRanking(documents: Array(related.prefix(6)), candidateVisits: candidateVisits)
+            }), let first = evidence.first else { return nil }
+            return RelatedDocument(id: id, sharedKeywords: evidence.prefix(3).map(\.label), evidence: first, score: score)
+        }
+        return RelatedDocumentRanking(documents: related, candidateVisits: candidateVisits)
     }
 }
 
