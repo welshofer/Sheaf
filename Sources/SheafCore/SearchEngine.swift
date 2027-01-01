@@ -271,7 +271,8 @@ public enum SearchEngine {
             // The notes and a suggested keyword's passage are cut to 220 characters where they are
             // taken. An excerpt cut around a match already ends with a whole word and its ellipsis,
             // which a second cut would take off.
-            var excerpt = String(document.context.prefix(220))
+            // Most candidates are rejected or show evidence from another field.
+            lazy var excerpt = String(document.context.prefix(220))
 
             for term in terms {
                 guard !Task.isCancelled else { return nil }
