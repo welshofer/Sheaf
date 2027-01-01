@@ -1249,6 +1249,53 @@ enum PDFIndexerChecks {
         try rows([])
     }
 
+    private static func searchRefreshIsAtomic(root: URL) async throws {
+        let url = root.appendingPathComponent("Refresh.sqlite")
+        let index = PersistentSearchIndex(url: url)
+        let paper = SearchDocument(id: UUID(), title: "Paper", context: "", tags: [], kind: .pdf, pages: [], capturedAt: .now)
+        let other = SearchDocument(id: UUID(), title: "Book", context: "", tags: [], kind: .pdf, pages: [], capturedAt: .now)
+        func update(_ pdf: SearchDocument, _ revision: String, _ text: [String]) async throws {
+            let pages = text.enumerated().map { ExtractedPage(number: $0.offset + 1, text: $0.element) }
+            try await index.update(id: pdf.id, revision: revision, encodedPages: JSONEncoder().encode(pages))
+        }
+        func execute(_ sql: String) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            try require(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Could not configure the search refresh fixture")
+        }
+        try await update(paper, "one", ["Aspen", "Beech", "Cedar", "Dogwood", "Elm"])
+        try await update(other, "book", ["Birch"])
+        let revised = ["Fir", "", "Cedar", "Ginkgo"]
+        try execute("""
+            CREATE TRIGGER fail_late BEFORE INSERT ON page_keys WHEN NEW.number=4
+            BEGIN SELECT RAISE(ABORT,'Late key failure'); END;
+            """)
+        do {
+            try await update(paper, "two", revised)
+            throw Failure(description: "A failed key write changed the search revision")
+        } catch SearchIndexError.unavailable {}
+        try execute("DROP TRIGGER fail_late")
+        let before = [paper.id: "one", other.id: "book"]
+        try require(try await index.revisions() == before, "A partial refresh changed committed revisions")
+        let original = try await index.search("aspen", metadata: [paper], expectedRevisions: before)
+        try require(original.first?.pageNumber == 1 && original.first?.excerpt == "Aspen", "Rollback lost the original page")
+
+        try await update(paper, "two", revised)
+        let after = [paper.id: "two", other.id: "book"]
+        try require(try await index.revisions() == after, "Retry did not save both revisions")
+        for term in ["aspen", "beech", "dogwood", "elm"] {
+            let hits = try await index.search(term, metadata: [paper, other], expectedRevisions: after)
+            try require(hits.isEmpty, "An edited, emptied or removed page stayed searchable")
+        }
+        for (text, id, page) in [("Fir", paper.id, 1), ("Cedar", paper.id, 3), ("Ginkgo", paper.id, 4), ("Birch", other.id, 1)] {
+            let hits = try await index.search(text, metadata: [paper, other], expectedRevisions: after)
+            try require(hits.count == 1 && hits[0].id == id && hits[0].pageNumber == page && hits[0].excerpt == text,
+                        "A search key points to the wrong page after retry")
+        }
+        print("PASS: refresh rolls back a late key failure and preserves exact page hits on retry")
+    }
+
     private static func refreshSkipsDamagedText(root: URL) async throws {
         let files = root.appendingPathComponent("Papers"), library = root.appendingPathComponent("Library")
         let suite = "Sheaf.SearchRecovery." + UUID().uuidString
@@ -1466,6 +1513,7 @@ enum PDFIndexerChecks {
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
         try await incrementalIndexing(root: root.appendingPathComponent("IncrementalIndexing"))
+        try await searchRefreshIsAtomic(root: root.appendingPathComponent("SearchRefresh"))
         try await refreshSkipsDamagedText(root: root.appendingPathComponent("SearchRecovery"))
         try await trigramEvidenceAcrossDocuments(root: root.appendingPathComponent("TrigramSearch"))
         try await shortSearchStopsAtTheFirstPage(root: root.appendingPathComponent("ShortSearch"))
