@@ -454,7 +454,14 @@ private final class PageTextDatabase {
         do {
             if let source {
                 guard source.databaseURL == url, let known = try snapshot(source.revision), known.generation == source.generation, known.count == source.count, known.textBytes == source.textBytes else { throw PageTextError.invalidCheckpoint }
-                try run("INSERT INTO pages SELECT ?,number,digest FROM pages WHERE generation=? AND number<=?", [result.generation, source.generation, String(source.count)])
+                // The primary key permits one row per page. Require a body for every
+                // integer page in this prefix before resuming past it.
+                try run("""
+                    INSERT INTO pages(generation,number,digest)
+                    SELECT ?,p.number,p.digest FROM pages AS p JOIN bodies AS b ON b.digest=p.digest
+                    WHERE p.generation=? AND p.number BETWEEN 1 AND ? AND typeof(p.number)='integer'
+                    """, [result.generation, source.generation, String(source.count)])
+                guard sqlite3_changes64(try open()) == source.count else { throw PageTextError.invalidCheckpoint }
             }
             try record(result); try Task.checkCancellation(); try execute("COMMIT")
             return result
