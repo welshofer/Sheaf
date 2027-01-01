@@ -582,7 +582,15 @@ public enum SearchEngine {
     /// The one joining rule behind both functions above. nil when it drops nothing; `offsets` is
     /// filled only with `recordingOffsets`, so indexing and the library search do not pay for it.
     private static func joinLineEndHyphens(_ text: String, recordingOffsets: Bool) -> (joined: String, offsets: [Int])? {
-        guard text.unicodeScalars.contains(where: { isHyphen($0) || $0 == "\u{AD}" }) else { return nil }
+        // Keep ordinary compounds and part numbers out of the full-page copy and offset map.
+        var afterHyphen = false
+        let mayDrop = text.unicodeScalars.contains { scalar in
+            if scalar == "\u{AD}" { return true }
+            if afterHyphen && scalar.properties.isWhitespace { return Character(scalar).isNewline }
+            afterHyphen = isHyphen(scalar)
+            return false
+        }
+        guard mayDrop else { return nil }
         let input = Array(text.unicodeScalars)
         var output = String.UnicodeScalarView()
         var offsets: [Int] = []

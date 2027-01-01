@@ -47,6 +47,18 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     #expect(SearchEngine.search("orbit", in: [paper]).first?.excerpt.contains("orbit") == true)
 }
 
+@Test func inlineHyphensPreserveLaterLineBreaksAndSourceOffsets() {
+    let prefix = "📘 AB-123\n- entries and well\u{2010}known items\n"
+    #expect(SearchEngine.joiningLineEndHyphensWithOffsets(prefix) == nil)
+    for split in ["-\t\u{A0}\r\n  ", "\u{2010} \u{85}", "-\u{2029}", "\u{AD}"] {
+        let page = prefix + "learn" + split + "ing"
+        let copy = SearchEngine.joiningLineEndHyphensWithOffsets(page)
+        #expect(copy?.joined == prefix + "learning")
+        #expect(copy?.offsets.last == page.utf16.count - 1)
+        #expect(copy?.offsets[prefix.utf16.count + 5] == prefix.utf16.count + 5 + split.utf16.count)
+    }
+}
+
 @Test func retrievesWordsFromPersonalContext() {
     let document = item(context: "Service for the Leica before our trip")
     let hits = SearchEngine.search("Leica trip", in: [document])
