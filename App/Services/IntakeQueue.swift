@@ -64,6 +64,10 @@ actor IntakeQueue {
         }
     }
 
+    struct BatchCleanupError: Error {
+        let reason: String
+    }
+
     /// The caller has committed every attachment. Directory removal stays off
     /// the main actor, including large batches delivered by file providers.
     func acknowledge(_ folder: URL) throws {
@@ -71,7 +75,14 @@ actor IntakeQueue {
               UUID(uuidString: folder.lastPathComponent) != nil else { throw IntakeValidation.ValidationError.wrongIdentity }
         try IntakeValidation.requireDirectory(root)
         try IntakeValidation.requireDirectory(folder)
-        try FileManager.default.removeItem(at: folder)
+        do {
+            try FileManager.default.removeItem(at: folder)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            // Keep the receipt even if only part of the batch could be removed.
+            throw BatchCleanupError(reason: error.localizedDescription)
+        }
         // Nothing is left to retry, so the list of its added files goes too.
         if let list = try? addedList(for: folder) { try? FileManager.default.removeItem(at: list) }
     }

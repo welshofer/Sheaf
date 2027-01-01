@@ -52,6 +52,7 @@ enum PDFFolderChecks {
         try await sharedItemsMessageCountsWhatWasTooLarge(root.appendingPathComponent("FolderSharedTooLarge"))
         try await cancelledShareValidationWaitsForRetry(root.appendingPathComponent("CancelledValidation"))
         try await lockedShareDoesNotBlockOtherBatches(root.appendingPathComponent("LockedShare"))
+        try await lockedShareDoesNotBlockOtherBatches(root.appendingPathComponent("LockedCleanup"), cleanup: true)
         try await sharedBatchesTheExtensionDidNotWriteAreSetAside(root.appendingPathComponent("FolderSharedSetAside"))
         try await folderAnswersDuringAScan(root.appendingPathComponent("FolderDuringScan"))
         try await unreadableSubfoldersNeverLoseRecords(root.appendingPathComponent("FolderUnreadable"))
@@ -2248,7 +2249,7 @@ enum PDFFolderChecks {
         print("PASS: the shared-items message says how many shared items were too large to add, for an image as for a PDF, beside what was added and what Sheaf does not keep, with out-of-range counts held in range")
     }
 
-    private static func lockedShareDoesNotBlockOtherBatches(_ area: URL) async throws {
+    private static func lockedShareDoesNotBlockOtherBatches(_ area: URL, cleanup: Bool = false) async throws {
         guard getuid() != 0 else {
             print("SKIP: the locked share check needs a non-root user")
             return
@@ -2272,6 +2273,11 @@ enum PDFFolderChecks {
         }
         let order = try await queue.folders()
         try require(order.count == 2, "Missing a share fixture")
+        if cleanup {
+            try await blockedShareCleanup(session, queue: queue, locked: order[0], inbox: inbox, files: files)
+            await session.indexer.stop()
+            return
+        }
         let locked = order[0], manifest = locked.appendingPathComponent("manifest.json")
         let bytes = try Data(contentsOf: manifest)
         let permissions = try manager.attributesOfItem(atPath: manifest.path)[.posixPermissions] ?? 0o600
@@ -2300,6 +2306,51 @@ enum PDFFolderChecks {
         }
         await session.indexer.stop()
         print("PASS: a locked share leaves other batches free to finish and retries once access returns")
+    }
+
+    private static func blockedShareCleanup(_ session: SheafSession, queue: IntakeQueue, locked: URL,
+                                            inbox: URL, files: URL) async throws {
+        let manager = FileManager.default
+        let batch = try await queue.validate(locked)
+        let name = batch.envelope.context
+        let permissions = try manager.attributesOfItem(atPath: locked.path)[.posixPermissions] ?? 0o700
+        try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: locked.path)
+        defer { try? manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: locked.path) }
+        try require(try await queue.folders().first == locked, "Blocked cleanup must precede the other share")
+        await session.addSharedItems()
+        let progress = try await queue.addedFiles(for: locked)
+        try require(progress.count == 1 && progress.first?.noteSaved == true &&
+                    session.sharedItemsMessage?.contains("Shared items are still waiting") == true,
+                    "Blocked cleanup lost a receipt or its retry warning")
+        try require(session.store.documents.count == 2 && Set(session.store.documents.map(\.context)) == ["Map", "Chart"],
+                    "A completed share blocked another share or lost a note")
+        guard let paper = session.store.documents.first(where: { $0.context == name }) else {
+            throw Failure(description: "Missing completed share")
+        }
+        try require(session.store.update(paper, title: "", context: "Edited", tags: [], collectionIDs: []),
+                    "Could not edit the saved note")
+        await session.addSharedItems()
+        try require(try await queue.addedFiles(for: locked) == progress && paper.context == "Edited",
+                    "Retry replayed a note or changed the receipt")
+        try manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: locked.path)
+        await session.addSharedItems()
+        try require(try manager.contentsOfDirectory(atPath: inbox.path).isEmpty && session.sharedItemsMessage == nil &&
+                    manager.contentsOfDirectory(atPath: files.path).sorted() == ["Chart.pdf", "Map.pdf"] &&
+                    paper.context == "Edited" && session.store.documents.count == 2, "Cleanup replayed a completed share")
+        for stem in ["Map", "Chart"] {
+            try require(try Data(contentsOf: files.appendingPathComponent(stem + ".pdf")) == Data(stem.utf8),
+                        "Share retry changed a PDF")
+        }
+        let mode = try manager.attributesOfItem(atPath: inbox.path)[.posixPermissions] ?? 0o700
+        try manager.setAttributes([.posixPermissions: 0o100], ofItemAtPath: inbox.path)
+        defer { try? manager.setAttributes([.posixPermissions: mode], ofItemAtPath: inbox.path) }
+        await session.addSharedItems()
+        try require(session.sharedItemsMessage?.contains("Shared items are still waiting") == true,
+                    "Could not simulate inbox listing failure")
+        try manager.setAttributes([.posixPermissions: mode], ofItemAtPath: inbox.path)
+        await session.addSharedItems()
+        try require(session.sharedItemsMessage == nil, "An empty inbox retained a retry warning after recovery")
+        print("PASS: blocked cleanup preserves progress, lets other shares finish and clears the warning on recovery")
     }
 
     private static func cancelledShareValidationWaitsForRetry(_ area: URL) async throws {

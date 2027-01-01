@@ -344,7 +344,7 @@ final class SheafSession {
         var added = 0, skipped = 0, oversized = 0, waiting = 0, inFolder = 0
         var largeImages = 0, unreadableImages = 0
         var unverifiedProgress = false, notesInOtherFolder = false
-        var batchReadFailure: String?
+        var batchFailure: String?
         // Why a file could not be copied, as the store put it. A drain runs at every
         // activation, so the store's failure is held back here instead of asking
         // for an alert each time; the waiting line below says it instead.
@@ -367,7 +367,7 @@ final class SheafSession {
                 } catch let failure as IntakeQueue.BatchReadError {
                     try Task.checkCancellation()
                     // A temporarily locked batch stays intact while other shares finish.
-                    if batchReadFailure == nil { batchReadFailure = failure.reason }
+                    if batchFailure == nil { batchFailure = failure.reason }
                     continue
                 }
                 let filenames = try batch.envelope.validatedFilenames()
@@ -469,11 +469,20 @@ final class SheafSession {
                     }
                 }
                 // A batch leaves the inbox only when every PDF in it has reached the folder.
-                if complete { try await queue.acknowledge(folder) }
+                if complete {
+                    do {
+                        try await queue.acknowledge(folder)
+                    } catch let failure as IntakeQueue.BatchCleanupError {
+                        try Task.checkCancellation()
+                        // The copies and notes are committed. Other shares can still finish.
+                        if batchFailure == nil { batchFailure = failure.reason }
+                    }
+                }
             }
         } catch is CancellationError {
             return
         } catch {
+            saidSharedItemsWait = true
             sharedItemsMessage = "Shared items are still waiting: " + error.localizedDescription
             return
         }
@@ -512,8 +521,8 @@ final class SheafSession {
         if unverifiedProgress {
             notes.append("Sheaf kept shared items for retry because it couldn’t verify which files were already added.")
         }
-        if let batchReadFailure {
-            notes.append("Shared items are still waiting: " + batchReadFailure)
+        if let batchFailure {
+            notes.append("Shared items are still waiting: " + batchFailure)
         }
         if !notes.isEmpty {
             let sentences = notes.joined(separator: " ")
@@ -524,7 +533,7 @@ final class SheafSession {
             sharedItemsMessage = nil
         }
         saidSharedItemsWait = waiting > 0 || inFolder > 0 || unverifiedProgress || notesInOtherFolder
-            || batchReadFailure != nil
+            || batchFailure != nil
         if added > 0 { indexer.start() }
     }
 
