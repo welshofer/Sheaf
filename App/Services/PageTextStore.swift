@@ -531,7 +531,13 @@ private final class PageTextDatabase {
                 readable = readable || !page.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let data = Data(page.text.utf8)
                 let digest = PageTextDigest.hex(data)
-                let query = try statement("INSERT OR IGNORE INTO bodies(digest,body) VALUES(?,?)", [digest])
+                // A full reread can restore a damaged body shared by several pages.
+                // Leave healthy duplicates untouched, including empty pages.
+                let query = try statement("""
+                    INSERT INTO bodies(digest,body) VALUES(?,?)
+                    ON CONFLICT(digest) DO UPDATE SET body=excluded.body
+                    WHERE bodies.body IS NOT excluded.body
+                    """, [digest])
                 defer { sqlite3_finalize(query) }
                 let bound = data.withUnsafeBytes { sqlite3_bind_blob(query, 2, $0.baseAddress, Int32($0.count), transient) }
                 if data.isEmpty { sqlite3_bind_zeroblob(query, 2, 0) }
