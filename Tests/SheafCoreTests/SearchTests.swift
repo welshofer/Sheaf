@@ -21,6 +21,16 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     #expect(SearchEngine.search("#camera", in: [link]).isEmpty)
 }
 
+@Test func normalizedSearchFieldsKeepSpacingAndUnicodeRules() {
+    let printable = String((32...126).map { Character(UnicodeScalar($0)!) })
+    #expect(SearchEngine.normalize(printable) == printable.lowercased())
+    #expect(SearchEngine.normalize("  Map   AA-2.PDF ") == " map aa-2.pdf ")
+    #expect(SearchEngine.normalize(" Blue Sky ") == " blue sky ")
+    #expect(SearchEngine.normalize("PDF\t\r\nFile") == "pdf file")
+    #expect(SearchEngine.normalize("learn-\ning Café") == "learning cafe")
+    #expect(SearchEngine.normalize("A\0B–Ｃ") == "a\0b-c")
+}
+
 @Test func retrievesWordsFromPersonalContext() {
     let document = item(context: "Service for the Leica before our trip")
     let hits = SearchEngine.search("Leica trip", in: [document])

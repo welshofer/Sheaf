@@ -617,6 +617,8 @@ public enum SearchEngine {
     /// its marks matches the word a PDF prints with them. An Arabic presentation form becomes the
     /// letter or letters it stands for, so a typed word matches a page PDFKit reads as shapes and ligatures.
     public static func normalize(_ text: String) -> String {
+        // Plain titles, filenames and tags often need only a change of case.
+        if hasSimpleSpacingAndASCII(text) { return text.lowercased() }
         let folded = expandingArabicPresentationForms(joiningLineEndHyphens(text))
             .folding(options: [.caseInsensitive, .diacriticInsensitive, .widthInsensitive], locale: posixLocale)
             .lowercased()
@@ -633,6 +635,15 @@ public enum SearchEngine {
             }
         }
         return String(scalars)
+    }
+
+    private static func hasSimpleSpacingAndASCII(_ text: String) -> Bool {
+        var space = false
+        for byte in text.utf8 {
+            guard (32...126).contains(byte), !(space && byte == 32) else { return false }
+            space = byte == 32
+        }
+        return true
     }
 
     public static func tokenize(_ query: String) -> [String] {
