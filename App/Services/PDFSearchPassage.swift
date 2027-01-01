@@ -110,12 +110,16 @@ actor PDFPassageFinder {
         let terms = PassageSearch.terms(query)
         guard !terms.isEmpty, snapshot.count > 0 else { return [] }
         let reader = try PageTextReader(snapshot)
-        return try (1...snapshot.count).map { number in
+        // A damaged generation may have holes. Grow only as each page is read.
+        var counts: [Int] = []
+        for number in 1...snapshot.count {
             try Task.checkCancellation()
-            return try autoreleasepool {
+            let count = try autoreleasepool {
                 try PassageSearch.count(in: try reader.page(number).text, terms: terms, matchingPhraseWhitespace: true)
             }
+            counts.append(count)
         }
+        return counts
     }
 
     /// A match's place among the matches on its own page, counted from 1.
