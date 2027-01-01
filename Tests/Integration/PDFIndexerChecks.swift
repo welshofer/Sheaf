@@ -1349,6 +1349,30 @@ enum PDFIndexerChecks {
         print("PASS: damaged text leaves only that PDF missing from search until a successful reread")
     }
 
+    private static func searchWithEmbeddedZero(root: URL) async throws {
+        let index = PersistentSearchIndex(url: root.appendingPathComponent("Search.sqlite"))
+        let pages = [ExtractedPage(number: 1, text: "Prefix\0Suffix and more"), ExtractedPage(number: 2, text: "Suffix")]
+        let encoded = try JSONEncoder().encode(pages)
+        var current = SearchDocument(id: UUID(), title: "Paper", context: "", tags: ["map"],
+                                     kind: .pdf, pages: [], capturedAt: .now)
+        var stale = current
+        stale.id = UUID()
+        let metadata = [current, stale]
+        for pdf in metadata { try await index.update(id: pdf.id, revision: "one", encodedPages: encoded) }
+        let revisions = [current.id: "one", stale.id: "two"]
+        current.pages = pages
+        for query in ["prefix\0suffix", "prefix\0absent", "\"Prefix\0Suffix and\"", "#map \0suffix",
+                      "prefix\0", "x\0", "\0", "prefix", "su", "suffix"] {
+            let expected = SearchEngine.search(query, in: [current, stale])
+            let actual = try await index.search(query, metadata: metadata, expectedRevisions: revisions)
+            try require(actual.count == expected.count && zip(actual, expected).allSatisfy { hit, direct in
+                hit.id == direct.id && hit.pageNumber == direct.pageNumber && hit.excerpt.utf8.elementsEqual(direct.excerpt.utf8) &&
+                hit.score == direct.score && hit.reason == direct.reason && hit.sheafReason == direct.sheafReason
+            }, "Embedded zero changed page evidence for \(query.debugDescription)")
+        }
+        print("PASS: search keeps the first page and original text for terms containing or following a zero byte")
+    }
+
     private static func trigramEvidenceAcrossDocuments(root: URL) async throws {
         let url = root.appendingPathComponent("search.sqlite")
         let index = PersistentSearchIndex(url: url)
@@ -1516,6 +1540,7 @@ enum PDFIndexerChecks {
         try await searchRefreshIsAtomic(root: root.appendingPathComponent("SearchRefresh"))
         try await refreshSkipsDamagedText(root: root.appendingPathComponent("SearchRecovery"))
         try await trigramEvidenceAcrossDocuments(root: root.appendingPathComponent("TrigramSearch"))
+        try await searchWithEmbeddedZero(root: root.appendingPathComponent("EmbeddedZero"))
         try await shortSearchStopsAtTheFirstPage(root: root.appendingPathComponent("ShortSearch"))
         try await forgottenSearchRows(root: root.appendingPathComponent("ForgetSearch"))
         try await backgroundReadingNeverRequestsDownload(root: root.appendingPathComponent("NoDownloadIndexer"))

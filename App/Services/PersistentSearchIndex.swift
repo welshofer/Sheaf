@@ -314,8 +314,9 @@ actor PersistentSearchIndex {
         let pageTerms: Set<String> = scopedCount == 0 ? [] : Set(terms)
         termLoop: for term in pageTerms {
             try Task.checkCancellation()
-            if term.count < 3 {
-                try shortMatches(term, into: &matches)
+            // FTS5 ends its query at a NUL even when the binding includes more bytes.
+            if term.count < 3 || term.utf8.contains(0) {
+                try literalMatches(term, into: &matches)
                 continue
             }
             // Trigram candidates join the scope in SQL, before sorting and returning.
@@ -371,10 +372,11 @@ actor PersistentSearchIndex {
         return text(statement, 0)
     }
 
-    /// Short terms have no trigram. Seek each eligible PDF in page order
+    /// For short terms without a trigram and terms with a NUL, use the
+    /// length-aware literal lookup. Seek each eligible PDF in page order
     /// and stop at its first whole-letter match. Limiting the SQL rows to
     /// one would let an earlier partial grapheme hide a later valid hit.
-    private func shortMatches(_ term: String, into matches: inout PageMatches) throws {
+    private func literalMatches(_ term: String, into matches: inout PageMatches) throws {
         let documents = try statement("SELECT document FROM query_scope")
         defer { sqlite3_finalize(documents) }
         let pages = try statement("""
