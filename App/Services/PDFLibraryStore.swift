@@ -1032,8 +1032,6 @@ final class PDFLibraryStore {
         }
 
         // Each record is matched at most once, in order of how sure the match is.
-        let byPath = Dictionary(documents.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
-        let byHash = Dictionary(grouping: documents, by: \.sha256)
         var claimed = Set<UUID>()
         var matches: [(record: PDFRecord, entry: PDFLibraryExport.PDFEntry)] = []
         var pending = export.pdfs
@@ -1044,9 +1042,16 @@ final class PDFLibraryStore {
                 return false
             }
         }
-        match { entry in byPath[entry.relativePath].flatMap { $0.sha256 == entry.sha256 ? $0 : nil } }
-        match { entry in byHash[entry.sha256].flatMap { $0.count == 1 ? $0[0] : nil } }
-        match { entry in byPath[entry.relativePath] }
+        if !pending.isEmpty {
+            let byPath = Dictionary(documents.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+            match { entry in byPath[entry.relativePath].flatMap { $0.sha256 == entry.sha256 ? $0 : nil } }
+            if !pending.isEmpty {
+                // Uniqueness still includes PDFs claimed by an exact match.
+                let byHash = Dictionary(grouping: documents, by: \.sha256)
+                match { entry in byHash[entry.sha256].flatMap { $0.count == 1 ? $0[0] : nil } }
+                match { entry in byPath[entry.relativePath] }
+            }
+        }
 
         var changes: [(PDFRecord, () -> Void)] = []
         var kept = 0

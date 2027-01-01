@@ -1972,6 +1972,16 @@ private enum LibraryBeforePassages {
         try require(said == "Imported. 2 of 2 PDFs in the file match a PDF here. 1 collection from the file was added. " +
                     "No PDF got anything new. Nothing this device already had was replaced.",
                     "An import that only created a collection said: \(said)")
+        let archive = PDFLibraryExport(exportedAt: day, collections: [.init(name: "Archive", archived: true)], pdfs: [])
+        let added = store.importMetadata(try PDFLibraryExport.decode(archive.encoded()), at: day)
+        let savedRevision = store.revision
+        let repeated = store.importMetadata(archive, at: day)
+        let reopened = try PDFLibraryStore(storageDirectory: directory)
+        try require(added?.matched == 0 && added?.unmatched == 0 && added?.filled == 0 && added?.kept == 0 &&
+                    added?.collectionsCreated == 1 && repeated?.collectionsCreated == 0 && store.revision == savedRevision &&
+                    reopened.documents.count == 9 && reopened.collections.contains { $0.name == "Archive" && $0.isArchived },
+                    "Importing only an archived collection changed PDF counts or lost the collection")
+        print("PASS: importing an archived collection without PDF entries saves it once")
         print("PASS: an import counts the file's PDFs that match, gain something, keep a differing title or notes, and have no PDF here, each PDF once, and the collections it created")
     }
 
