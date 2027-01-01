@@ -274,15 +274,18 @@ private final class PageTextDatabase {
     /// errors it always had, so a legacy file that cannot be read is never replaced.
     private let reportsDamage: Bool
     private var connection: OpaquePointer?
+    private var pageQuery: OpaquePointer?
     private let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     init(url: URL, readOnly: Bool = false, reportsDamage: Bool) {
         self.url = url; self.readOnly = readOnly; self.reportsDamage = reportsDamage
     }
     deinit { close() }
 
-    /// Ends the connection, which every call leaves with no statement open. The next use opens
+    /// Release the prepared lookup before closing its connection. The next use opens
     /// whatever file is at `url` by then.
     func close() {
+        if let pageQuery { sqlite3_finalize(pageQuery) }
+        pageQuery = nil
         if let connection { sqlite3_close(connection) }
         connection = nil
     }
@@ -414,8 +417,20 @@ private final class PageTextDatabase {
     }
     func page(generation: String, number: Int) throws -> ExtractedPage {
         try Task.checkCancellation()
-        let query = try statement("SELECT bodies.body,pages.digest FROM pages JOIN bodies ON bodies.digest=pages.digest WHERE generation=? AND number=?", [generation, String(number)])
-        defer { sqlite3_finalize(query) }
+        let query: OpaquePointer
+        if let pageQuery {
+            query = pageQuery
+        } else {
+            query = try statement("""
+                SELECT bodies.body,pages.digest FROM pages JOIN bodies ON bodies.digest=pages.digest
+                WHERE generation=? AND number=?
+                """)
+            pageQuery = query
+        }
+        // Reuse the compiled query, never the row or its read transaction.
+        defer { sqlite3_reset(query); sqlite3_clear_bindings(query) }
+        guard sqlite3_bind_text(query, 1, generation, Int32(generation.utf8.count), transient) == SQLITE_OK,
+              sqlite3_bind_int64(query, 2, Int64(number)) == SQLITE_OK else { throw PageTextError.unavailable }
         let status = sqlite3_step(query)
         guard status == SQLITE_ROW else { throw failure(status, otherwise: .invalidCheckpoint) }
         let size = Int(sqlite3_column_bytes(query, 0))
