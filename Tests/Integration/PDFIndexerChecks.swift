@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SheafCore
 import SQLite3
 import os
@@ -200,6 +201,21 @@ enum PDFIndexerChecks {
         try require(await store.removeMissing() == 1, "The test PDF was not forgotten")
         try require(try await indexer.textSnapshot(for: document) == nil, "A forgotten PDF still supplied text")
         print("PASS: page lookups follow appends, reject replacement and forgotten PDFs, and recover only live missing text")
+    }
+
+    private static func savedPageDigestFormat() throws {
+        // Previous versions formatted each byte separately, including leading zeroes.
+        let samples = ["", "e\u{301} 🗺️", "é", "one\0two\r\n"] + (0..<256).map { "Page \($0)" }
+        var leadingZero = false
+        for text in samples {
+            let data = Data(text.utf8)
+            let saved = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+            leadingZero = leadingZero || saved.hasPrefix("0")
+            try require(PageTextDigest.hex(data) == saved && PDFPassageFinder.digest(text) == saved,
+                        "A page no longer has the digest saved by earlier versions")
+        }
+        try require(leadingZero, "The page fixtures did not cover a leading zero")
+        print("PASS: page storage and Find retain the saved lowercase digest format for exact UTF-8 bytes")
     }
 
     private static func matchedPageText(root: URL) async throws {
@@ -1288,6 +1304,7 @@ enum PDFIndexerChecks {
     }
 
     static func run(root: URL) async throws {
+        try savedPageDigestFormat()
         try await savedPageTotalsMustBeValid(root: root.appendingPathComponent("SavedPageTotals"))
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))

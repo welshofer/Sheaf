@@ -1,6 +1,5 @@
 import Foundation
 import SQLite3
-import CryptoKit
 import SheafCore
 
 /// Disposable, device-local text cache. Only immutable page snapshots cross this actor boundary.
@@ -193,7 +192,7 @@ actor PersistentSearchIndex {
                     try autoreleasepool {
                     let page = try pageAt(offset)
                     guard !page.text.isEmpty else { return }
-                    let digest = SHA256.hash(data: Data(page.text.utf8)).map { String(format: "%02x", $0) }.joined()
+                    let digest = PageTextDigest.hex(Data(page.text.utf8))
                     if let old = rows.removeValue(forKey: page.number) {
                         if old.digest == digest { return }
                         try run("DELETE FROM pages WHERE rowid=?", [String(old.row)])

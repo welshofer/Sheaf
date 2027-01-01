@@ -1,5 +1,4 @@
 import Foundation
-import CryptoKit
 import PDFKit
 import SheafCore
 
@@ -132,7 +131,7 @@ actor PDFPassageFinder {
     }
 
     nonisolated static func digest(_ text: String) -> String {
-        SHA256.hash(data: Data(text.utf8)).map { String(format: "%02x", $0) }.joined()
+        PageTextDigest.hex(Data(text.utf8))
     }
 }
 

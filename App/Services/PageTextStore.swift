@@ -4,6 +4,21 @@ import CryptoKit
 import Darwin
 import SheafCore
 
+/// The page store, search cache and Find use the same lowercase digest of the original bytes.
+enum PageTextDigest {
+    private static let digits = Array("0123456789abcdef".utf8)
+
+    static func hex(_ data: Data) -> String {
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(SHA256.Digest.byteCount * 2)
+        for byte in SHA256.hash(data: data) {
+            bytes.append(digits[Int(byte >> 4)])
+            bytes.append(digits[Int(byte & 0x0f)])
+        }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+}
+
 /// Copies share the same descriptor, so the last reader/job/export releases ownership.
 struct PageTextSnapshot: Sendable {
     fileprivate let record: PageTextRevision
@@ -406,11 +421,8 @@ private final class PageTextDatabase {
         let size = Int(sqlite3_column_bytes(query, 0))
         guard size <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
         let data = sqlite3_column_blob(query, 0).map { Data(bytes: $0, count: size) } ?? Data()
-        guard Self.digest(data) == text(query, 1), let body = String(data: data, encoding: .utf8) else { throw PageTextError.invalidCheckpoint }
+        guard PageTextDigest.hex(data) == text(query, 1), let body = String(data: data, encoding: .utf8) else { throw PageTextError.invalidCheckpoint }
         return .init(number: number, text: body)
-    }
-    private static func digest(_ data: Data) -> String {
-        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
     }
     private func record(_ snapshot: PageTextRevision) throws {
         try run("INSERT INTO revisions(revision,generation,count,bytes,readable) VALUES(?,?,?,?,?)",
@@ -503,7 +515,7 @@ private final class PageTextDatabase {
                 guard bytes <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
                 readable = readable || !page.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                 let data = Data(page.text.utf8)
-                let digest = Self.digest(data)
+                let digest = PageTextDigest.hex(data)
                 let query = try statement("INSERT OR IGNORE INTO bodies(digest,body) VALUES(?,?)", [digest])
                 defer { sqlite3_finalize(query) }
                 let bound = data.withUnsafeBytes { sqlite3_bind_blob(query, 2, $0.baseAddress, Int32($0.count), transient) }
