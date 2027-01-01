@@ -1834,7 +1834,8 @@ private enum LibraryBeforePassages {
         try require(store.update(both, title: "Mine", context: "My note", tags: [], collectionIDs: []) &&
                     store.update(notesOnly, title: notesOnly.title, context: "Written here", tags: [], collectionIDs: []) &&
                     store.update(titled, title: "Kept title", context: "Only here", tags: [], collectionIDs: []) &&
-                    store.update(spaced, title: "Same", context: "Same note", tags: [], collectionIDs: []),
+                    store.update(spaced, title: "Same", context: "Same note", tags: [], collectionIDs: []) &&
+                    store.update(empty, title: empty.title, context: "", tags: [], collectionIDs: [shelf.id]),
                     "Import count fixture edits failed")
 
         let export = PDFLibraryExport(exportedAt: day, collections: [
@@ -1848,7 +1849,9 @@ private enum LibraryBeforePassages {
             entry("Titled.pdf", "03", collections: ["existing shelf"]),
             // Only spaces and line ends differ: not kept, and nothing to gain.
             entry("Spaced.pdf", "04", title: "  Same \n", notes: " Same note\n"),
-            entry("Empty.pdf", "05", title: "From the file", notes: "File note", tags: ["x"], collections: ["New shelf"]),
+            // Keep the membership already here and add the new one just once.
+            entry("Empty.pdf", "05", title: "From the file", notes: "File note", tags: ["x"],
+                  collections: ["New shelf", "new SHELF"]),
             // The same contents under another name on the other device.
             entry("Moved there.pdf", "06", notes: "Carried"),
             // Five PDFs this device does not have. A collection only they name is not made.
@@ -1873,7 +1876,8 @@ private enum LibraryBeforePassages {
         try require(notesOnly.context == "Written here" && notesOnly.tags == ["added"] && !notesOnly.titleIsCustom &&
                     titled.title == "Kept title" && titled.context == "Only here" && titled.collectionIDs == [shelf.id] &&
                     empty.title == "From the file" && empty.titleIsCustom && empty.context == "File note" &&
-                    empty.tags == ["x"] && empty.collectionIDs == [newShelf.id] &&
+                    empty.tags == ["x"] &&
+                    empty.collectionIDs == [shelf.id, newShelf.id].sorted(by: { $0.uuidString < $1.uuidString }) &&
                     moved.relativePath == "Moved here.pdf" && moved.context == "Carried" && !moved.titleIsCustom,
                     "An import did not fill the four PDFs it reported as filled, or replaced what one already had")
         try require(store.documents.count == 9 &&
@@ -1882,8 +1886,10 @@ private enum LibraryBeforePassages {
                     }, "An import created a PDF, or changed one the file does not list")
 
         let revision = store.revision
+        let memberships = empty.collectionIDs
         let second = store.importMetadata(export, at: day)
-        try require(second?.matched == 6 && second?.filled == 0 && second?.kept == 2 && second?.unmatched == 5 &&
+        try require(empty.collectionIDs == memberships && second?.matched == 6 && second?.filled == 0 &&
+                    second?.kept == 2 && second?.unmatched == 5 &&
                     second?.collectionsCreated == 0 && store.revision == revision && store.collections.count == 2,
                     "A second import of the hand-built file counted \(String(describing: second)) or changed the library")
 

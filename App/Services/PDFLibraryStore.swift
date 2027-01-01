@@ -1014,27 +1014,26 @@ final class PDFLibraryStore {
         var changes: [(PDFRecord, () -> Void)] = []
         var kept = 0
         for (record, entry) in matches {
-            var title = record.title, titleIsCustom = record.titleIsCustom
+            // Use the same values for merging and detecting changes, reading each field once.
+            let oldTitle = record.title, wasCustom = record.titleIsCustom
+            let oldNotes = record.context, oldTags = record.tags, oldIDs = record.collectionIDs
             let written = entry.title?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             // Exports include only written titles, even when the receiving file has that name.
-            if !record.titleIsCustom, !written.isEmpty {
-                title = written
-                titleIsCustom = true
-            }
-            let ownNotes = record.context.trimmingCharacters(in: .whitespacesAndNewlines)
+            let title = !wasCustom && !written.isEmpty ? written : oldTitle
+            let titleIsCustom = wasCustom || !written.isEmpty
+            let ownNotes = oldNotes.trimmingCharacters(in: .whitespacesAndNewlines)
             let fileNotes = entry.notes.trimmingCharacters(in: .whitespacesAndNewlines)
-            let notes = !ownNotes.isEmpty || fileNotes.isEmpty ? record.context : entry.notes
-            if (record.titleIsCustom && !written.isEmpty && written != record.title) ||
+            let notes = !ownNotes.isEmpty || fileNotes.isEmpty ? oldNotes : entry.notes
+            if (wasCustom && !written.isEmpty && written != oldTitle) ||
                (!ownNotes.isEmpty && !fileNotes.isEmpty && fileNotes != ownNotes) {
                 kept += 1
             }
-            let tags = TagNormalizer.normalize(record.tags + entry.tags)
-            let memberships = Set(record.collectionIDs)
-                .union(entry.collections.compactMap { collectionID(named: $0, archived: false) })
-            let collectionIDs = memberships == Set(record.collectionIDs)
-                ? record.collectionIDs : memberships.sorted { $0.uuidString < $1.uuidString }
-            guard title != record.title || titleIsCustom != record.titleIsCustom || notes != record.context ||
-                  tags != record.tags || collectionIDs != record.collectionIDs else { continue }
+            let tags = TagNormalizer.normalize(oldTags + entry.tags)
+            let oldMemberships = Set(oldIDs)
+            let memberships = oldMemberships.union(entry.collections.compactMap { collectionID(named: $0, archived: false) })
+            let collectionIDs = memberships == oldMemberships ? oldIDs : memberships.sorted { $0.uuidString < $1.uuidString }
+            guard title != oldTitle || titleIsCustom != wasCustom || notes != oldNotes ||
+                  tags != oldTags || collectionIDs != oldIDs else { continue }
             changes.append((record, {
                 record.title = title
                 record.titleIsCustom = titleIsCustom
