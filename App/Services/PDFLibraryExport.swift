@@ -157,23 +157,34 @@ struct PDFLibraryExport: Codable, Equatable, Sendable {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .iso8601
         struct Header: Decodable { var format: String; var version: Int }
-        guard let header = try? decoder.decode(Header.self, from: data) else {
-            // A copy or transfer that stopped partway is not valid JSON, so no field of it can be
-            // read. `encoded()` sorts its keys, which puts the format name before the list of
-            // PDFs: a file that still holds the name is a Sheaf export, damaged. A file without
-            // it, such as an export cut inside its collections, has nothing that says it is Sheaf's.
-            throw data.range(of: Data(formatName.utf8)) == nil ? ReadError.notAnExport : ReadError.damagedSomewhere
+        // Check compatibility before interpreting the body, sharing one JSON parse.
+        struct SupportedExport: Decodable {
+            let value: PDFLibraryExport
+
+            init(from decoder: any Decoder) throws {
+                let header = try Header(from: decoder)
+                guard header.format == PDFLibraryExport.formatName, header.version >= 1 else {
+                    throw ReadError.notAnExport
+                }
+                guard header.version <= PDFLibraryExport.currentVersion else {
+                    throw ReadError.newerVersion(header.version)
+                }
+                value = try PDFLibraryExport(from: decoder)
+            }
         }
-        guard header.format == formatName else { throw ReadError.notAnExport }
-        guard header.version >= 1 else { throw ReadError.notAnExport }
-        guard header.version <= currentVersion else { throw ReadError.newerVersion(header.version) }
         let export: PDFLibraryExport
         do {
-            export = try decoder.decode(PDFLibraryExport.self, from: data)
-        } catch let error as DecodingError {
-            throw damage(error, in: data, decoder: decoder)
+            export = try decoder.decode(SupportedExport.self, from: data).value
+        } catch let error as ReadError {
+            throw error
         } catch {
-            throw ReadError.notAnExport
+            // Only a failed decode needs a separate header check. A cut-off transfer may
+            // still contain the format name even though its header is no longer readable.
+            guard (try? decoder.decode(Header.self, from: data)) != nil else {
+                throw data.range(of: Data(formatName.utf8)) == nil ? ReadError.notAnExport : ReadError.damagedSomewhere
+            }
+            guard let error = error as? DecodingError else { throw ReadError.notAnExport }
+            throw damage(error, in: data, decoder: decoder)
         }
         // Either field can match a PDF on its own. Reject a damaged identity
         // before the other field can attach notes to the wrong record.

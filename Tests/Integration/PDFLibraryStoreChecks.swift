@@ -2092,6 +2092,17 @@ private enum LibraryBeforePassages {
                     "A PDF with an unreadable path was reported as \(String(describing: noPath))")
         let older = try damaged { $0["version"] = 0 }
         try require(older == .notAnExport, "A version below 1 was reported as \(String(describing: older))")
+        let future = PDFLibraryExport.currentVersion + 1
+        let incompatible = try damaged { object in
+            object["version"] = future
+            object["pdfs"] = "different representation"
+        }
+        let foreign = try damaged { object in
+            object["format"] = "Another format"
+            object["exportedAt"] = false
+        }
+        try require(incompatible == .newerVersion(future) && foreign == .notAnExport,
+                    "An incompatible body took precedence over its format or version")
         let badDate = try damaged { $0["exportedAt"] = "yesterday" }
         try require(badDate == .damaged(entry: "the file", field: "export date"),
                     "An export date that is not a date was reported as \(String(describing: badDate))")
