@@ -1001,21 +1001,34 @@ final class PDFLibraryStore {
     func importMetadata(_ export: PDFLibraryExport, at date: Date = .now) -> PDFLibraryExport.ImportResult? {
         func key(_ name: String) -> String { name.folding(options: [.caseInsensitive], locale: nil) }
         var collectionsByName: [String: UUID] = [:]
-        for collection in collections where collectionsByName[key(collection.name)] == nil {
-            collectionsByName[key(collection.name)] = collection.id
+        for collection in collections {
+            let folded = key(collection.name)
+            if collectionsByName[folded] == nil { collectionsByName[folded] = collection.id }
         }
         var created: [PDFCollectionRecord] = []
         func collectionID(named raw: String, archived: Bool) -> UUID? {
             let name = raw.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !name.isEmpty else { return nil }
-            if let id = collectionsByName[key(name)] { return id }
+            let folded = key(name)
+            if let id = collectionsByName[folded] { return id }
             let collection = PDFCollectionRecord(name: name, createdAt: date)
             if archived { collection.archivedAt = date }
             created.append(collection)
-            collectionsByName[key(name)] = collection.id
-            return collection.id
+            let id = collection.id
+            collectionsByName[folded] = id
+            return id
         }
         for entry in export.collections { _ = collectionID(named: entry.name, archived: entry.archived) }
+
+        // Many PDFs list the same names. Only reuse an exact spelling, and
+        // keep at most as many spellings as there are resolved collections.
+        var membershipsByName: [String: (raw: String, id: UUID)] = [:]
+        func membershipID(_ raw: String) -> UUID? {
+            if let cached = membershipsByName[raw], cached.raw.utf8.elementsEqual(raw.utf8) { return cached.id }
+            guard let id = collectionID(named: raw, archived: false) else { return nil }
+            if membershipsByName.count < collectionsByName.count { membershipsByName[raw] = (raw, id) }
+            return id
+        }
 
         // Each record is matched at most once, in order of how sure the match is.
         let byPath = Dictionary(documents.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
@@ -1053,7 +1066,7 @@ final class PDFLibraryStore {
             }
             let tags = TagNormalizer.normalize(oldTags + entry.tags)
             let oldMemberships = Set(oldIDs)
-            let memberships = oldMemberships.union(entry.collections.compactMap { collectionID(named: $0, archived: false) })
+            let memberships = oldMemberships.union(entry.collections.compactMap { membershipID($0) })
             let collectionIDs = memberships == oldMemberships ? oldIDs : memberships.sorted { $0.uuidString < $1.uuidString }
             guard title != oldTitle || titleIsCustom != wasCustom || notes != oldNotes ||
                   tags != oldTags || collectionIDs != oldIDs else { continue }
