@@ -623,12 +623,14 @@ final class PDFLibraryIndexer {
             store.document(id) === document && document.sha256 == digest && document.relativePath == path &&
             document.processingState == .indexing && !document.isHidden && !document.isMissing
         }
-        func setAside(_ message: String?, forgettingText: Bool = false) -> Bool {
+        func setAside(_ message: String, forgettingText: Bool = false) -> Bool {
             deferred.insert(id)
             return store.saveProcessing {
                 document.processingState = .queued
-                document.processingMessage = message
                 if forgettingText { document.textRevision = nil }
+                // A wait replaces the progress report, but the saved pages still need review.
+                let review = document.textRevision == nil ? nil : Self.carriedReviewNotice(document.processingMessage)
+                document.processingMessage = Self.progressMessage(message, review: review)
             }
         }
         // Asks for one scan per PDF, until its record changes or it is retried.
@@ -693,9 +695,9 @@ final class PDFLibraryIndexer {
                 let saved: Bool
                 if let next = result.nextPage {
                     // Still being read: only how far, which neither the outline nor the counts show.
+                    let progress = "Read \(next) of \(result.totalPages) pages…"
                     saved = store.saveProcessing(progressOf: document, textRevision: revision,
-                                                 message: "Read \(next) of \(result.totalPages) pages…"
-                                                     + (reviewNotice.map { Self.reviewSeparator + $0 } ?? ""))
+                                                 message: Self.progressMessage(progress, review: reviewNotice))
                 } else {
                     saved = store.saveProcessing(changingKeywordsOf: document) {
                         document.textRevision = revision
@@ -778,8 +780,12 @@ final class PDFLibraryIndexer {
 
     private static let reviewSeparator = " Needs review: "
 
+    private static func progressMessage(_ message: String, review: String?) -> String {
+        message + (review.map { reviewSeparator + $0 } ?? "")
+    }
+
     private static func carriedReviewNotice(_ message: String?) -> String? {
-        guard let message, message.hasPrefix("Read "), let range = message.range(of: reviewSeparator) else { return nil }
+        guard let message, let range = message.range(of: reviewSeparator) else { return nil }
         let notice = String(message[range.upperBound...])
         return notice.isEmpty ? nil : notice
     }
