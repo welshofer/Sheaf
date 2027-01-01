@@ -27,6 +27,16 @@ final class SheafReadingList {
         }
     }
 
+    /// Each position stands alone. One malformed row need not hide other
+    /// places or push them out of the next save. Keep encoding plain entries.
+    private struct StoredPosition: Decodable {
+        let entry: Entry?
+
+        init(from decoder: any Decoder) throws {
+            entry = try? Entry(from: decoder)
+        }
+    }
+
     static let limit = 6
     private let preferences: UserDefaults
     private let key = "sheaf.continueReading"
@@ -35,9 +45,10 @@ final class SheafReadingList {
     init(preferences: UserDefaults) {
         self.preferences = preferences
         guard let data = preferences.data(forKey: key),
-              let saved = try? JSONDecoder().decode([Entry].self, from: data) else { return }
+              let saved = try? JSONDecoder().decode([StoredPosition].self, from: data) else { return }
         var seen = Set<UUID>()
-        for entry in saved where entry.isValid && seen.insert(entry.id).inserted {
+        for position in saved {
+            guard let entry = position.entry, entry.isValid, seen.insert(entry.id).inserted else { continue }
             recent.append(entry)
             if recent.count == Self.limit { break }
         }

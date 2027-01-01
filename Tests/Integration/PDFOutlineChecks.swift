@@ -155,6 +155,7 @@ import SheafCore
         try await formFieldsAreReadOnly(root: root, plain: plainURL, budget: budget)
         try await readerComesBackToItsPlace(root: root, budget: budget)
         try continueReading(root: root)
+        try recoverReadingPlaces(root: root)
         try statusesAreSharedWithTheOverview(root: root)
         try savedPassagesRowComesFromTheOutline(root: root)
     }
@@ -416,6 +417,46 @@ import SheafCore
         slidesAgain.view.removeFromSuperview()
         await slidesAgain.close().value
         print("PASS: a reader made again comes back to its place on the page: 1-up at twice the fit, halfway down page 3, at the same scale with the same point at the view's top-left corner, after Sheaf leaves the screen and after one or two low-memory warnings; in a smaller view at that scale and point, and at the fit in a view whose fit is larger; Continuous at the fit lower on a tall page, and with part of the page before it above the first page wholly in view, which stays the reader's page; a place is not used for Continuous, another PDF or another page, which open at the page at the fit")
+    }
+
+    private static func recoverReadingPlaces(root: URL) throws {
+        let suite = "Sheaf.RecoverReading." + UUID().uuidString
+        guard let defaults = UserDefaults(suiteName: suite) else { throw Failure(message: "No test preferences") }
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let key = "sheaf.continueReading", digest = String(repeating: "c", count: 64)
+        let store = try PDFLibraryStore(storageDirectory: root.appendingPathComponent("ReadingRecovery"))
+        let papers = try (1...7).map {
+            try PDFFileObservation(relativePath: "Paper\($0).pdf", sha256: digest, byteCount: 42)
+        }
+        _ = store.reconcile(observed: papers, scanIsComplete: true)
+        typealias Entry = SheafReadingList.Entry
+        let entries = store.documents.enumerated().map {
+            Entry(id: $0.element.id, digest: digest, page: $0.offset + 2, pageCount: 10)
+        }
+        try require(entries.count == 7, "Missing a reading fixture")
+        let invalid = Entry(id: entries[0].id, digest: digest, page: 1, pageCount: 10)
+        let duplicate = Entry(id: entries[0].id, digest: digest, page: 9, pageCount: 10)
+        let data = try JSONEncoder().encode([invalid, entries[0], duplicate] + entries.dropFirst())
+        guard var rows = try JSONSerialization.jsonObject(with: data) as? [Any] else {
+            throw Failure(message: "Expected an array of positions")
+        }
+        rows.insert(["id": entries[1].id.uuidString, "page": "unknown"], at: 3)
+        rows.insert(NSNull(), at: 4)
+        let mixed = try JSONSerialization.data(withJSONObject: rows)
+        defaults.set(mixed, forKey: key)
+        let reading = SheafReadingList(preferences: defaults)
+        try require(reading.entries(in: store) == Array(entries.prefix(6)) && defaults.data(forKey: key) == mixed,
+                    "One malformed position displaced a valid place or rewrote the preference")
+        let next = entries[6]
+        reading.record(id: next.id, digest: digest, page: next.page, count: next.pageCount)
+        let saved = [next] + entries.prefix(5)
+        try require(SheafReadingList(preferences: defaults).entries(in: store) == saved,
+                    "The next visit lost the recovered order or exceeded six positions")
+        let broken = Data("[{".utf8)
+        defaults.set(broken, forKey: key)
+        try require(SheafReadingList(preferences: defaults).entries(in: store).isEmpty && defaults.data(forKey: key) == broken,
+                    "An unreadable list was used or rewritten")
+        print("PASS: Continue Reading recovers independent valid positions and preserves their order on the next visit")
     }
 
     private static func continueReading(root: URL) throws {
