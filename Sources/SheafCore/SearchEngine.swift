@@ -691,8 +691,16 @@ public enum SearchEngine {
     }
 
     private static func excerpt(of text: String, around match: Range<String.Index>) -> String {
-        let start = text.index(match.lowerBound, offsetBy: -55, limitedBy: text.startIndex) ?? text.startIndex
-        let end = text.index(start, offsetBy: 220, limitedBy: text.endIndex) ?? text.endIndex
+        let limit = 220
+        var start = text.index(match.lowerBound, offsetBy: -55, limitedBy: text.startIndex) ?? text.startIndex
+        var end = text.index(start, offsetBy: limit, limitedBy: text.endIndex) ?? text.endIndex
+        // Give up just enough leading context to keep a fitting phrase highlightable.
+        if end < match.upperBound,
+           let shifted = text.index(match.upperBound, offsetBy: -limit, limitedBy: text.startIndex),
+           shifted <= match.lowerBound {
+            start = shifted
+            end = match.upperBound
+        }
         let words = wholeWords(of: text, in: start..<end, around: match)
         return (words.lowerBound == text.startIndex ? "" : "…") + String(text[words])
             .replacingOccurrences(of: "\n", with: " ") + (words.upperBound == text.endIndex ? "" : "…")

@@ -728,6 +728,33 @@ func quotedCaptureDateTextRemainsLiteral(_ phrase: String) {
     #expect(typesetHit?.excerpt.contains("Caf\u{E9} \u{2018}Machine\u{2019} learning Notes.") == true)
 }
 
+@Test func libraryExcerptsKeepFittingPhrasesHighlightable() throws {
+    let prefix = String(repeating: "intro ", count: 40)
+    for length in [165, 166, 220, 221] {
+        let phrase = "🐈 " + String(repeating: "a", count: length - 7) + " pear"
+        let query = "\"\(phrase)\""
+        let wrapped = phrase.replacingOccurrences(of: " pear", with: "\npear")
+        let paper = item(pages: [.init(number: 3, text: prefix + wrapped + " after")])
+        let note = item(context: prefix + phrase + " after")
+        let hits = SearchEngine.search(query, in: [paper, note])
+        #expect(hits.map(\.pageNumber) == [nil, 3])
+        for hit in hits {
+            #expect(hit.excerpt.count <= 222)
+            let ranges = SearchHighlight.ranges(in: hit.excerpt, query: query)
+            if length <= 220 {
+                #expect(ranges.map { String(hit.excerpt[$0]) } == [phrase])
+            } else {
+                #expect(ranges.isEmpty)
+                #expect(hit.excerpt == "…" + prefix.suffix(54) + phrase.prefix(165) + "…")
+            }
+        }
+    }
+    let early = "🐈 " + String(repeating: "a", count: 215)
+    let note = item(context: "Hello " + early + " after")
+    let hit = try #require(SearchEngine.search("\"\(early)\"", in: [note]).first)
+    #expect(hit.excerpt == "…" + early + "…")
+}
+
 @Test func excerptBeginsAndEndsWithWholeWords() throws {
     // Six-letter words and single spaces: the match is 140 characters in, and each cut, 55
     // characters before the match and 220 in all, falls inside a word ("w|ord13" and "word|44").
