@@ -62,14 +62,17 @@ public enum PassageSearch {
     /// How many matches Find steps through on one page: the occurrences `range` returns one
     /// after another. With `through`, only those that begin at or before the start of that
     /// match are counted, which is that match's place on its page, counted from 1.
-    public static func count(in text: String, terms: [String], through: NSRange? = nil) throws -> Int {
-        try count(in: text, terms: terms, through: through, didPrepare: {}, didSearch: { _ in })
+    public static func count(in text: String, terms: [String], through: NSRange? = nil,
+                             matchingPhraseWhitespace: Bool = false) throws -> Int {
+        try count(in: text, terms: terms, through: through, matchingPhraseWhitespace: matchingPhraseWhitespace,
+                  didPrepare: {}, didSearch: { _ in })
     }
 
     static func count(in text: String, terms: [String], through: NSRange? = nil,
-                      didPrepare: () -> Void, didSearch: (String) -> Void) throws -> Int {
+                      matchingPhraseWhitespace: Bool = false, didPrepare: () -> Void, didSearch: (String) -> Void) throws -> Int {
         var count = 0
-        try walk(in: text, terms: terms, from: 0, didPrepare: didPrepare, didSearch: didSearch) { match in
+        try walk(in: text, terms: terms, from: 0, matchingPhraseWhitespace: matchingPhraseWhitespace,
+                 didPrepare: didPrepare, didSearch: didSearch) { match in
             if let through, match.location > through.location { return false }
             count += 1
             return through?.location != match.location
@@ -81,14 +84,16 @@ public enum PassageSearch {
     /// wins at each position; navigation skips occurrences overlapping the last.
     /// A word the page hyphenates at a line end is matched as the library search matches it,
     /// and its range covers the hyphen and the line break ("learn-\ning" for "learning").
+    /// For parsed queries, match a space in a phrase to a run of whitespace. Raw terms stay literal.
     public static func range(in text: String, terms: [String], after: NSRange? = nil,
-                             direction: PassageDirection = .forward,
+                             direction: PassageDirection = .forward, matchingPhraseWhitespace: Bool = false,
                              didSearch: (String) -> Void = { _ in }) throws -> NSRange? {
         // Backward navigation replays the same greedy sequence. A backwards
         // string search could select a contained term skipped going forward.
         let start = direction == .forward ? after.map { NSMaxRange($0) } ?? 0 : 0
         var found: NSRange?
-        try walk(in: text, terms: terms, from: start, didPrepare: {}, didSearch: didSearch) { candidate in
+        try walk(in: text, terms: terms, from: start, matchingPhraseWhitespace: matchingPhraseWhitespace,
+                 didPrepare: {}, didSearch: didSearch) { candidate in
             if direction == .backward, let after, NSMaxRange(candidate) > after.location { return false }
             found = candidate
             return direction == .backward
@@ -96,21 +101,65 @@ public enum PassageSearch {
         return found
     }
 
+    /// Map each UTF-16 unit back through any joined words or expanded ligatures. A collapsed
+    /// space spans its entire original run, including when a quoted phrase ends with a space.
+    private struct SearchCopy {
+        let text: String
+        let offsets: [Int]
+        var spaceEnds: [Int: Int] = [:]
+    }
+
+    private static func searchCopy(_ text: String, collapseWhitespace: Bool) throws -> SearchCopy? {
+        let joined = SearchEngine.joiningLineEndHyphensWithOffsets(text)
+        let input = joined?.joined ?? text
+        var afterSpace = false
+        guard collapseWhitespace, input.unicodeScalars.contains(where: { scalar in
+            if afterSpace && scalar.properties.generalCategory == .nonspacingMark { return true }
+            let space = scalar.properties.isWhitespace
+            let changes = space && (afterSpace || scalar != " ")
+            afterSpace = space
+            return changes
+        }) else {
+            return joined.map { SearchCopy(text: $0.joined, offsets: $0.offsets) }
+        }
+        var output = String.UnicodeScalarView()
+        var offsets: [Int] = []
+        var spaceEnds: [Int: Int] = [:]
+        var unit = 0
+        var previousWasSpace = false
+        for scalar in input.unicodeScalars {
+            if unit.isMultiple(of: 4096) { try Task.checkCancellation() }
+            let isSpace = scalar.properties.isWhitespace
+            // A mark removed by indexing does not divide a whitespace run. Fold it with
+            // its space, as a mark in isolation can fold differently from one on a base.
+            let ignoredMark = previousWasSpace && scalar.properties.generalCategory == .nonspacingMark
+                && SearchEngine.normalize(" " + String(scalar)) == " "
+            if previousWasSpace && (isSpace || ignoredMark) {
+                spaceEnds[offsets.count - 1] = (joined?.offsets[unit] ?? unit) + 1
+            } else {
+                output.append(isSpace ? " " : scalar)
+                for index in unit..<(unit + UTF16.width(scalar)) {
+                    offsets.append(joined?.offsets[index] ?? index)
+                }
+            }
+            previousWasSpace = isSpace || ignoredMark
+            unit += UTF16.width(scalar)
+        }
+        return SearchCopy(text: String(output), offsets: offsets, spaceEnds: spaceEnds)
+    }
+
     /// Prepare the original and joined representations once per traversal.
     /// Carry each term's next candidate forward without collecting all matches.
-    private static func walk(in text: String, terms: [String], from first: Int, didPrepare: () -> Void,
+    private static func walk(in text: String, terms: [String], from first: Int,
+                             matchingPhraseWhitespace: Bool, didPrepare: () -> Void,
                              didSearch: (String) -> Void, visit: (NSRange) -> Bool) throws {
         try Task.checkCancellation()
         didPrepare()
         let source = text as NSString
         // Quotes and dashes fold one UTF-16 unit for one, so ranges found here are ranges in `text`.
         let folded = SearchEngine.foldingQuotesAndDashes(text) as NSString
-        // A second copy with line-end hyphens joined and each Arabic ligature written as its letters,
-        // as `SearchEngine.normalize` does both, and the offset in `text` of each of its UTF-16 units.
-        // nil when nothing is joined and the page holds no ligature: that copy would be the page
-        // itself, so the page is searched once, as before.
-        let joined = SearchEngine.joiningLineEndHyphensWithOffsets(text)
-        let joinedFolded = joined.map { SearchEngine.foldingQuotesAndDashes($0.joined) as NSString }
+        let joined = try searchCopy(text, collapseWhitespace: matchingPhraseWhitespace && terms.contains { $0.contains(" ") })
+        let joinedFolded = joined.map { SearchEngine.foldingQuotesAndDashes($0.text) as NSString }
         let terms = terms.map(SearchEngine.foldingQuotesAndDashes)
         let length = source.length
         let options: NSString.CompareOptions = [.caseInsensitive, .diacriticInsensitive, .widthInsensitive]
@@ -134,8 +183,9 @@ public enum PassageSearch {
             let found = joinedFolded.range(of: term, options: options,
                 range: NSRange(location: low, length: joinedFolded.length - low), locale: SearchEngine.posixLocale)
             guard found.location != NSNotFound, found.length > 0 else { return notFound }
-            return NSRange(location: offsets[found.location],
-                           length: offsets[NSMaxRange(found) - 1] + 1 - offsets[found.location])
+            let last = NSMaxRange(found) - 1
+            let end = joined?.spaceEnds[last] ?? (offsets[last] + 1)
+            return NSRange(location: offsets[found.location], length: end - offsets[found.location])
         }
         func next(start: Int) throws -> NSRange? {
             guard start < length else { return nil }
@@ -188,7 +238,8 @@ public enum SearchHighlight {
         guard !terms.isEmpty, !text.isEmpty, limit > 0 else { return [] }
         var found: [Range<String.Index>] = []
         var last: NSRange?
-        while found.count < limit, let match = try? PassageSearch.range(in: text, terms: terms, after: last),
+        while found.count < limit,
+              let match = try? PassageSearch.range(in: text, terms: terms, after: last, matchingPhraseWhitespace: true),
               match.length > 0, let range = Range(match, in: text) {
             found.append(range)
             last = match
