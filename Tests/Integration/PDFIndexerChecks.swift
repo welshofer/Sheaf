@@ -389,6 +389,65 @@ enum PDFIndexerChecks {
         print("PASS: background reading never asks for a download")
     }
 
+    private static func reviewSurvivesWaitingForDownload(root: URL) async throws {
+        let files = root.appendingPathComponent("Papers"), library = root.appendingPathComponent("Library")
+        let suite = "Sheaf.WaitingReview." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        try write("Recovered\u{0C}Banyan", to: files.appendingPathComponent("Cloud.pdf"))
+        let downloaded = OSAllocatedUnfairLock(initialState: true)
+        let requests = OSAllocatedUnfairLock(initialState: 0)
+        var services = PDFFolderFileServices.system
+        services.isDownloaded = { _ in downloaded.withLock { $0 } }
+        services.requestDownload = { _ in requests.withLock { $0 += 1 } }
+        let warning = "Page 1 could not be read for search. The other pages can be searched."
+        var revision = ""
+
+        // Wait twice across launches, then finish from the saved page.
+        for attempt in 0..<3 {
+            downloaded.withLock { $0 = true }
+            let store = try PDFLibraryStore(storageDirectory: library, fileServices: services)
+            let indexer = PDFLibraryIndexer(store: store, storageDirectory: library,
+                workBudget: BackgroundWorkBudget(monitorsSystem: false), preferences: UserDefaults(suiteName: suite)!,
+                extractor: FixtureExtractor(), batchPause: .milliseconds(1))
+            indexer.pause()
+            try require(await store.connectFolder(files), "The review fixture was not scanned")
+            await indexer.waitUntilIdle()
+            guard let book = store.documents.first else { throw Failure(description: "No review fixture") }
+            if attempt == 0 {
+                let text = PageTextStore(url: library.appendingPathComponent("PageText.sqlite"))
+                let saved = try await text.append([ExtractedPage(number: 1, text: "")], to: text.begin(from: nil))
+                revision = saved.revision
+                try require(store.saveProcessing(progressOf: book, textRevision: revision,
+                                                  message: "Read 1 of 2 pages… Needs review: " + warning),
+                            "The page needing review could not be saved")
+            }
+            downloaded.withLock { $0 = attempt == 2 }
+            indexer.resume()
+            await indexer.waitUntilIdle()
+            try require(requests.withLock { $0 } == 0, "Resuming requested a download")
+            if attempt < 2 {
+                try require(book.processingState == .queued && book.textRevision == revision &&
+                            book.processingMessage == "Not on this device yet. Open it to download it from iCloud. Needs review: " + warning,
+                            "A wait dropped or repeated the saved review notice")
+            } else {
+                guard let snapshot = try await indexer.textSnapshot(for: book) else {
+                    throw Failure(description: "Resuming lost the saved pages")
+                }
+                let reader = try PageTextReader(snapshot)
+                let first = try reader.page(1), second = try reader.page(2)
+                try require(snapshot.count == 2 && first.text.isEmpty && second.text == "Banyan" &&
+                            book.processingState == .review && book.processingMessage == warning,
+                            "Resuming reread the first page or forgot it needed review")
+                indexer.retry(book)
+                await indexer.waitUntilIdle()
+                try require(book.processingState == .ready && book.processingMessage == nil,
+                            "A complete reread kept an obsolete review notice")
+            }
+            await indexer.stop()
+        }
+        print("PASS: unreadable-page notices survive repeated waits and relaunch, and clear on a clean reread")
+    }
+
     /// A PDF set aside until the next scan is waiting, not being read, so the
     /// reading count leaves it out and the waiting count names it.
     private static func readingCountLeavesOutSetAsidePDFs(root: URL) async throws {
@@ -1144,6 +1203,7 @@ enum PDFIndexerChecks {
         try await shortSearchStopsAtTheFirstPage(root: root.appendingPathComponent("ShortSearch"))
         try await forgottenSearchRows(root: root.appendingPathComponent("ForgetSearch"))
         try await backgroundReadingNeverRequestsDownload(root: root.appendingPathComponent("NoDownloadIndexer"))
+        try await reviewSurvivesWaitingForDownload(root: root.appendingPathComponent("WaitingReview"))
         try await readingCountLeavesOutSetAsidePDFs(root: root.appendingPathComponent("WaitingCountIndexer"))
         try await collectionsAppearDuringExtraction(root: root.appendingPathComponent("ProgressiveIndexer"))
         try await quietRunsDoNotRegroup(root: root.appendingPathComponent("QuietRuns"))
