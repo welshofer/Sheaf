@@ -156,16 +156,20 @@ public struct PDFLibraryPlan: Equatable, Sendable {
             }
             return plan
         }
+        let absentInPathOrder: [Int]
         var absentByDigest: [String: [Int]] = [:]
         let possibleMoves: Set<String>
         if scanIsComplete {
             possibleMoves = []
-            // Put the earliest path last in each group. Consuming a match then
-            // removes one element without copying every remaining duplicate.
-            for index in unmatched.values.sorted(by: { known[$0].relativePath > known[$1].relativePath }) {
-                absentByDigest[known[index].sha256, default: []].append(index)
+            // Each group holds positions in the same ordered list used for missing
+            // records. Pop the earliest path first, even for identical copies.
+            absentInPathOrder = unmatched.values.sorted { known[$0].relativePath < known[$1].relativePath }
+            for position in absentInPathOrder.indices.reversed() {
+                let index = absentInPathOrder[position]
+                absentByDigest[known[index].sha256, default: []].append(position)
             }
         } else {
+            absentInPathOrder = []
             // A partial scan cannot pair moves. Every new copy of an unmatched
             // digest must wait, so neither path order nor multiplicity matters.
             possibleMoves = Set(unmatched.values.lazy.map { known[$0].sha256 })
@@ -174,6 +178,7 @@ public struct PDFLibraryPlan: Equatable, Sendable {
         // records zero for a file whose size it does not know, such as an older system's
         // iCloud placeholder.
         var unreadSizes = Set<Int64>()
+        var moved = [Bool](repeating: false, count: absentInPathOrder.count)
 
         for file in unplaced {
             guard let digest = file.sha256 else {
@@ -186,20 +191,22 @@ public struct PDFLibraryPlan: Equatable, Sendable {
                 plan.waiting.append(file.relativePath)
                 continue
             }
-            guard let index = absentByDigest[digest]?.last else {
+            guard let position = absentByDigest[digest]?.popLast() else {
                 plan.added.append(file); continue
             }
-            absentByDigest[digest]?.removeLast()
+            moved[position] = true
+            let index = absentInPathOrder[position]
             plan.moved.append(.init(id: known[index].id, file: file))
         }
 
-        if scanIsComplete {
+        if scanIsComplete, plan.moved.count < absentInPathOrder.count {
             // An entry the size of a file that could not be read may be that file under a
             // new name. It is left undecided until the file is read: then its contents move
             // the entry, or the entry is missing.
-            plan.missing = absentByDigest.values.flatMap { $0 }
-                .filter { !unreadSizes.contains(known[$0].byteCount) }
-                .sorted { known[$0].relativePath < known[$1].relativePath }.map { known[$0].id }
+            for (position, index) in absentInPathOrder.enumerated() where !moved[position] {
+                let entry = known[index]
+                if !unreadSizes.contains(entry.byteCount) { plan.missing.append(entry.id) }
+            }
         }
         return plan
     }
