@@ -161,16 +161,17 @@ actor PersistentSearchIndex {
     func update(id: UUID, revision: String, encodedPages: Data) throws {
         try autoreleasepool {
             let pages = encodedPages.isEmpty ? [] : try JSONDecoder().decode([ExtractedPage].self, from: encodedPages)
-            try updatePages(id: id, revision: revision, count: pages.count) { pages[$0] }
+            try updatePages(id: id, revision: revision, count: pages.count) { (pages[$0], nil) }
         }
     }
 
     func update(id: UUID, snapshot: PageTextSnapshot) throws {
         let reader = try PageTextReader(snapshot)
-        try updatePages(id: id, revision: snapshot.revision, count: snapshot.count) { try reader.page($0 + 1) }
+        try updatePages(id: id, revision: snapshot.revision, count: snapshot.count) { try reader.verifiedPage($0 + 1) }
     }
 
-    private func updatePages(id: UUID, revision: String, count: Int, pageAt: (Int) throws -> ExtractedPage) throws {
+    private func updatePages(id: UUID, revision: String, count: Int,
+                             pageAt: (Int) throws -> (page: ExtractedPage, digest: String?)) throws {
         try Task.checkCancellation()
         try autoreleasepool {
             try execute("BEGIN IMMEDIATE")
@@ -199,9 +200,9 @@ actor PersistentSearchIndex {
                 for offset in 0..<count {
                     try Task.checkCancellation()
                     try autoreleasepool {
-                        let page = try pageAt(offset)
+                        let (page, verifiedDigest) = try pageAt(offset)
                         guard !page.text.isEmpty else { return }
-                        let digest = PageTextDigest.hex(Data(page.text.utf8))
+                        let digest = verifiedDigest ?? PageTextDigest.hex(Data(page.text.utf8))
                         if let old = rows.removeValue(forKey: page.number) {
                             if old.digest == digest { return }
                             try removePage(old.row, using: deletes)

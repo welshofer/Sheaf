@@ -127,7 +127,7 @@ actor PageTextStore {
         for start in stride(from: 1, through: source.count, by: 20) {
             try Task.checkCancellation()
             copied = try autoreleasepool {
-                let pages = try (start...min(start + 19, source.count)).map { try legacy.page(generation: source.generation, number: $0) }
+                let pages = try (start...min(start + 19, source.count)).map { try legacy.page(generation: source.generation, number: $0).page }
                 return try database.append(pages, to: copied)
             }
         }
@@ -256,7 +256,11 @@ final class PageTextReader {
     }
     func page(_ number: Int) throws -> ExtractedPage {
         guard number > 0, number <= snapshot.count else { throw PageTextError.invalidCheckpoint }
-        return try database.page(generation: snapshot.generation, number: number)
+        return try database.page(generation: snapshot.generation, number: number).page
+    }
+    func verifiedPage(_ number: Int) throws -> (page: ExtractedPage, digest: String?) {
+        guard number > 0, number <= snapshot.count else { throw PageTextError.invalidCheckpoint }
+        return try database.page(generation: snapshot.generation, number: number, includingDigest: true)
     }
     func window(startingAt: Int, count: Int = 20) throws -> [ExtractedPage] {
         let start = min(max(0, startingAt), snapshot.count)
@@ -415,7 +419,7 @@ private final class PageTextDatabase {
         return .init(databaseURL: url, generation: generation, revision: revision, count: count,
                      textBytes: bytes, hasReadableText: readable == 1)
     }
-    func page(generation: String, number: Int) throws -> ExtractedPage {
+    func page(generation: String, number: Int, includingDigest: Bool = false) throws -> (page: ExtractedPage, digest: String?) {
         try Task.checkCancellation()
         let query: OpaquePointer
         if let pageQuery {
@@ -436,8 +440,20 @@ private final class PageTextDatabase {
         let size = Int(sqlite3_column_bytes(query, 0))
         guard size <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
         let data = sqlite3_column_blob(query, 0).map { Data(bytes: $0, count: size) } ?? Data()
-        guard PageTextDigest.hex(data) == text(query, 1), let body = String(data: data, encoding: .utf8) else { throw PageTextError.invalidCheckpoint }
-        return .init(number: number, text: body)
+        let digest = PageTextDigest.hex(data)
+        guard digest == text(query, 1), let body = String(data: data, encoding: .utf8) else {
+            throw PageTextError.invalidCheckpoint
+        }
+        // Only reuse the verified digest when decoding preserved the exact UTF-8 bytes.
+        let identical = includingDigest && body.utf8.withContiguousStorageIfAvailable { buffer in
+            guard buffer.count == data.count else { return false }
+            if buffer.isEmpty { return true }
+            return data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
+                guard let source = bytes.baseAddress, let decoded = buffer.baseAddress else { return false }
+                return memcmp(source, decoded, buffer.count) == 0
+            }
+        } == true
+        return (ExtractedPage(number: number, text: body), identical ? digest : nil)
     }
     private func record(_ snapshot: PageTextRevision) throws {
         try run("INSERT INTO revisions(revision,generation,count,bytes,readable) VALUES(?,?,?,?,?)",

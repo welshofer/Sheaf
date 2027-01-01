@@ -292,6 +292,29 @@ enum PDFIndexerChecks {
         print("PASS: page lookups follow appends, reject replacement and forgotten PDFs, and recover only live missing text")
     }
 
+    private static func verifiedPageDigests(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = PageTextStore(url: root.appendingPathComponent("Source.sqlite"))
+        let samples = ["plain text", "", "e\u{301}", "é", "🍃\0Oak", "\u{FEFF}Willow", "\u{FEFF}"]
+        let pages = samples.enumerated().map { ExtractedPage(number: $0.offset + 1, text: $0.element) }
+        let saved = try await store.append(pages, to: store.begin(from: nil))
+        let reader = try PageTextReader(saved)
+        for number in 1...samples.count {
+            let (page, digest) = try reader.verifiedPage(number)
+            let plain = try reader.page(number)
+            try require(page.number == number && page.text.utf8.elementsEqual(plain.text.utf8) &&
+                        (digest == nil || digest == PDFPassageFinder.digest(plain.text)), "The reader returned an unrelated digest")
+            if number == 1 { try require(digest != nil, "A plain page was verified but its digest was lost") }
+        }
+        let index = PersistentSearchIndex(url: root.appendingPathComponent("Search.sqlite"))
+        let pdf = SearchDocument(id: UUID(), title: "Tree", context: "", tags: [], kind: .pdf, pages: [], capturedAt: .now)
+        try await index.update(id: pdf.id, revision: "json", encodedPages: JSONEncoder().encode(pages))
+        try await index.update(id: pdf.id, snapshot: saved)
+        let hits = try await index.search("oak", metadata: [pdf], expectedRevisions: [pdf.id: saved.revision])
+        try require(hits.first?.pageNumber == 5 && hits.first?.excerpt == samples[4], "A verified update changed the source page")
+        print("PASS: a saved page shares a digest only for the exact text read by search")
+    }
+
     private static func savedPageDigestFormat() throws {
         // Previous versions formatted each byte separately, including leading zeroes.
         let samples = ["", "e\u{301} 🗺️", "é", "one\0two\r\n"] + (0..<256).map { "Page \($0)" }
@@ -1531,6 +1554,7 @@ enum PDFIndexerChecks {
 
     static func run(root: URL) async throws {
         try savedPageDigestFormat()
+        try await verifiedPageDigests(root: root.appendingPathComponent("VerifiedDigest"))
         try await batchWritesAreAtomic(root: root.appendingPathComponent("BatchWrites"))
         try await rereadRepairsSharedText(root: root.appendingPathComponent("RereadText"))
         try await savedPageTotalsMustBeValid(root: root.appendingPathComponent("SavedPageTotals"))
