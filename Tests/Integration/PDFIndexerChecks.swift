@@ -1432,6 +1432,19 @@ enum PDFIndexerChecks {
                                    kind: .pdf, pages: [], capturedAt: .now)
         try await cache.update(id: other.id, revision: "two",
             encodedPages: JSONEncoder().encode([ExtractedPage(number: 1, text: "A letter")]))
+        var replaced = pdf
+        replaced.title = "Notes"
+        replaced.pages = [ExtractedPage(number: 5, text: "notes appendix")]
+        let work = OSAllocatedUnfairLock(initialState: 0)
+        let title = try await cache.search("#kept notes", metadata: [replaced, other],
+            expectedRevisions: [pdf.id: "old", other.id: "two"]) { _ in work.withLock { $0 += 1 } }
+        let missing = try await cache.search("notes appendix", metadata: [replaced],
+            expectedRevisions: [:]) { _ in work.withLock { $0 += 1 } }
+        try require(title.count == 1 && title[0].id == pdf.id && title[0].pageNumber == nil &&
+                    title[0].score == 12 && title[0].reason == "Matched tags, title" && title[0].excerpt.isEmpty &&
+                    missing.isEmpty && work.withLock { $0 } == 0,
+                    "A search without current text scanned stale pages or changed a metadata hit")
+
         let scoped = OSAllocatedUnfairLock(initialState: 0), all = OSAllocatedUnfairLock(initialState: 0)
         let limited = try await cache.search("notes", metadata: [pdf, other],
             expectedRevisions: [pdf.id: "one", other.id: "stale"]) { _ in scoped.withLock { $0 += 1 } }
