@@ -4,6 +4,28 @@ import Testing
 
 private let insightDigest = String(repeating: "a", count: 64)
 
+@Test func keywordEvidenceKeepsUsablePagesWhenOnePassageExceedsByteLimits() throws {
+    let wide = "machine" + String(repeating: " ", count: 2_500) + "learning"
+    let marks = "A" + String(repeating: "\u{301}", count: 1_200)
+    let longTerm = String(repeating: "漢", count: 32)
+    let pair = longTerm + " " + longTerm
+    let garden = "Orchid" + String(repeating: " ", count: 180) + "Garden"
+    let pages = [ExtractedPage(number: 1, text: wide),
+                 ExtractedPage(number: 2, text: "ML and Leica Leica Leica " + marks),
+                 ExtractedPage(number: 3, text: [pair, pair, garden, "Orchid Garden"].joined(separator: "\n"))]
+    let info = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning.pdf", pages: pages)
+    try info.validate(originalSHA256: insightDigest, pages: pages)
+    let learning = info.keywords.first { $0.term == "machine learning" }
+    #expect(learning?.pageNumber == 2)
+    #expect(learning?.snippet == "ML")
+    #expect(info.keywords.contains { $0.term == "leica" && $0.pageNumber == 2 })
+    #expect(info.keywords.contains { $0.term == "orchid garden" && $0.snippet == garden })
+    #expect(!info.keywords.contains { $0.term == pair })
+    let ordinary = [ExtractedPage(number: 1, text: "machine learning")] + pages.dropFirst()
+    let reference = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning.pdf", pages: ordinary)
+    #expect(learning?.score == reference.keywords.first { $0.term == "machine learning" }?.score)
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)
