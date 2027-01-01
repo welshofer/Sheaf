@@ -2020,6 +2020,27 @@ private enum LibraryBeforePassages {
                     "An import archived a collection this device has open")
         try require(store.documents.count == 6 && store.documents.allSatisfy { !$0.isHidden && !$0.isMissing && !$0.titleIsCustom },
                     "An import created or removed a PDF, hid or marked one missing, or wrote a title")
+        let repeated = [" Élan ", "E\u{301}lan", "reading", " Trail ", "TRAIL", " "]
+        let memberships = PDFLibraryExport(exportedAt: day, collections: [
+            .init(name: "Élan", archived: true), .init(name: "ÉLAN", archived: false)
+        ], pdfs: [
+            entry("Revised.pdf", "11", collections: repeated),
+            entry("Single.pdf", "31", collections: repeated),
+            entry("Absent.pdf", "99", collections: ["Unmatched"])
+        ])
+        let additions = store.importMetadata(memberships, at: day)
+        guard let elan = store.collections.first(where: { $0.name == "Élan" }),
+              let trail = store.collections.first(where: { $0.name == "Trail" }) else {
+            throw Failure(description: "Repeated membership fixture lost a collection")
+        }
+        let expected: Set<UUID> = [reading.id, elan.id, trail.id]
+        try require(additions?.collectionsCreated == 2 && additions?.unmatched == 1 && additions?.filled == 2 &&
+                    store.collections.count == 4 && elan.isArchived && !trail.isArchived &&
+                    Set(revised.collectionIDs) == expected && Set(single.collectionIDs) == expected,
+                    "Repeated names changed membership, archive state or unmatched collections")
+        let revision = store.revision
+        try require(store.importMetadata(memberships, at: day)?.filled == 0 && store.revision == revision,
+                    "Repeating the membership import wrote the same values again")
         print("PASS: import matches by path last, matches no PDF by contents two PDFs share, claims each PDF once, and joins collections by name keeping their archived state")
     }
 
