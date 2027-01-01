@@ -26,6 +26,25 @@ private let insightDigest = String(repeating: "a", count: 64)
     #expect(learning?.score == reference.keywords.first { $0.term == "machine learning" }?.score)
 }
 
+@Test func overlappingTopicsWithIdenticalFractionalScoresUseTheTermTieBreak() throws {
+    let documents = try (0..<60).map { n -> InsightDocument in
+        let id = try #require(UUID(uuidString: String(format: "00000000-0000-0000-0000-%012d", n)))
+        let score = 6.35 + log(1.0 + Double(n % 8 + 1)) * 1.4
+        let words = ["oak", "oaks"].map { term in
+            KeywordEvidence(term: term, label: "\(term) \(n)", score: score, pageNumber: 1,
+                            snippet: "oak and oaks", source: "text")
+        }
+        return InsightDocument(id: id, insights: DocumentInsights(originalSHA256: insightDigest,
+            keywords: n < 48 ? words : [], sampledPages: 1, totalPages: 1))
+    }
+    for input in [documents, Array(documents.reversed())] {
+        let topics = try LibraryOrganizer.organize(input).collections
+        #expect(topics.map(\.id) == ["oak"])
+        #expect(topics.first?.name == "oak 0")
+        #expect(topics.first?.members.count == 48)
+    }
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)
