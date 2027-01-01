@@ -31,6 +31,22 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     #expect(SearchEngine.normalize("A\0B–Ｃ") == "a\0b-c")
 }
 
+@Test func searchFallbackKeepsWholeNotesAndHonorsPageEvidence() {
+    let prefix = String(repeating: "x", count: 219) + "👩🏽‍🚀"
+    var paper = item(title: "Guide", context: prefix + "ending", tags: ["keep"],
+                     pages: [.init(number: 7, text: "Flight information")])
+    paper.sourceURL = "https://example.org/orbit"
+    for query in ["guide", "#keep", "orbit", ""] {
+        #expect(SearchEngine.search(query, in: [paper]).first?.excerpt == prefix)
+    }
+    let page = SearchEngine.search("flight", in: [paper]).first
+    #expect(page?.excerpt == "Flight information")
+    #expect(page?.pageNumber == 7)
+    #expect(SearchEngine.search("flight absent", in: [paper]).isEmpty)
+    paper.context = ""
+    #expect(SearchEngine.search("orbit", in: [paper]).first?.excerpt.contains("orbit") == true)
+}
+
 @Test func retrievesWordsFromPersonalContext() {
     let document = item(context: "Service for the Leica before our trip")
     let hits = SearchEngine.search("Leica trip", in: [document])
