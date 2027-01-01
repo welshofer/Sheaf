@@ -60,6 +60,56 @@ enum PDFIndexerChecks {
         return (store, indexer)
     }
 
+    private static func resumeRequiresEverySavedPage(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        func change(_ database: URL, _ sql: String) throws {
+            var connection: OpaquePointer?
+            defer { sqlite3_close(connection) }
+            try require(sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(connection, sql, nil, nil, nil) == SQLITE_OK && sqlite3_changes(connection) == 1,
+                        "Could not change the synthetic page mapping")
+        }
+        func count(_ database: URL, _ table: String) throws -> Int64 {
+            var connection: OpaquePointer?, statement: OpaquePointer?
+            defer { sqlite3_finalize(statement); sqlite3_close(connection) }
+            try require(sqlite3_open_v2(database.path, &connection, SQLITE_OPEN_READONLY, nil) == SQLITE_OK &&
+                        sqlite3_prepare_v2(connection, "SELECT COUNT(*) FROM \(table)", -1, &statement, nil) == SQLITE_OK &&
+                        sqlite3_step(statement) == SQLITE_ROW, "Could not count stored \(table)")
+            return sqlite3_column_int64(statement, 0)
+        }
+
+        let faults = ["number=7", "number=0", "number=1.5", "digest='missing'"]
+        for (index, fault) in faults.enumerated() {
+            let store = PageTextStore(url: root.appendingPathComponent("Pages\(index).sqlite"))
+            let pages = (1...3).map { ExtractedPage(number: $0, text: "Page \($0)") }
+            let source = try await store.append(pages, to: store.begin(from: nil))
+            let database = source.databaseURL
+            try change(database, "UPDATE pages SET \(fault) WHERE number=2")
+            let revisions = try count(database, "revisions")
+            do {
+                _ = try await store.begin(from: source)
+                throw Failure(description: "Resumed after a missing page with \(fault)")
+            } catch PageTextError.invalidCheckpoint {}
+            let reader = try PageTextReader(source)
+            let first = try reader.page(1), last = try reader.page(3)
+            try require(try count(database, "revisions") == revisions && count(database, "pages") == 3 &&
+                        first.text == "Page 1" && last.text == "Page 3", "An incomplete copy left changes")
+        }
+
+        // A shorter checkpoint can share a generation with later pages, and bodies can repeat.
+        let store = PageTextStore(url: root.appendingPathComponent("Shared.sqlite"))
+        let empty = try await store.begin(from: nil)
+        let pages = ["", "Same", "Same"].enumerated().map { ExtractedPage(number: $0.offset + 1, text: $0.element) }
+        let prefix = try await store.append(pages, to: empty)
+        _ = try await store.append([ExtractedPage(number: 4, text: "Later")], to: prefix)
+        let zero = try await store.begin(from: empty)
+        let copy = try await store.begin(from: prefix)
+        let saved = try PageTextReader(copy).window(startingAt: 0)
+        try require(zero.count == 0 && saved.map(\.text) == ["", "Same", "Same"],
+                    "Resuming an earlier checkpoint changed the saved prefix")
+        print("PASS: resuming requires every saved page and body and preserves valid earlier checkpoints")
+    }
+
     private static func savedTextFollowsLiveContents(root: URL) async throws {
         let suite = "Sheaf.TextOwnership." + UUID().uuidString
         defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
@@ -1197,6 +1247,7 @@ enum PDFIndexerChecks {
     }
 
     static func run(root: URL) async throws {
+        try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
         try await incrementalIndexing(root: root.appendingPathComponent("IncrementalIndexing"))
         try await trigramEvidenceAcrossDocuments(root: root.appendingPathComponent("TrigramSearch"))
