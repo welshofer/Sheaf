@@ -18,6 +18,8 @@ public struct KeywordEvidence: Codable, Equatable, Sendable, Identifiable {
 
 public struct DocumentInsights: Codable, Equatable, Sendable {
     public static let currentVersion = 4
+    fileprivate static let maximumKeywordBytes = 160
+    fileprivate static let maximumSnippetBytes = 2_048
     public var version = currentVersion
     public var originalSHA256: String
     public var keywords: [KeywordEvidence]
@@ -42,10 +44,10 @@ public struct DocumentInsights: Codable, Equatable, Sendable {
             throw SyncRecordError.invalidRecord
         }
         for keyword in keywords {
-            guard !keyword.term.isEmpty, keyword.term.utf8.count <= 160,
-                  !keyword.label.isEmpty, keyword.label.utf8.count <= 160,
+            guard !keyword.term.isEmpty, keyword.term.utf8.count <= Self.maximumKeywordBytes,
+                  !keyword.label.isEmpty, keyword.label.utf8.count <= Self.maximumKeywordBytes,
                   keyword.score.isFinite, keyword.score > 0, keyword.score <= 100,
-                  !keyword.snippet.isEmpty, keyword.snippet.utf8.count <= 2_048,
+                  !keyword.snippet.isEmpty, keyword.snippet.utf8.count <= Self.maximumSnippetBytes,
                   ["text", "filename"].contains(keyword.source) else { throw SyncRecordError.invalidRecord }
             if let number = keyword.pageNumber {
                 guard keyword.source == "text", number > 0, number <= totalPages,
@@ -62,7 +64,7 @@ public enum KeywordExtractor {
         var count = 0
         var pages: Set<Int> = []
         var filename = false
-        var evidence: KeywordEvidence
+        var evidence: KeywordEvidence?
     }
     private struct Token {
         var raw: String
@@ -122,7 +124,8 @@ public enum KeywordExtractor {
             }
         }
         let ranked = candidates.values.compactMap { candidate -> KeywordEvidence? in
-            var result = candidate.evidence
+            guard var result = candidate.evidence,
+                  candidate.pages.isEmpty || result.pageNumber != nil else { return nil }
             let words = result.term.split(separator: " ").count
             let named = canonicalLabels[result.term] != nil
             guard candidate.filename || candidate.count >= (words > 1 || named ? 2 : 3) else { return nil }
@@ -201,19 +204,24 @@ public enum KeywordExtractor {
                 let between = text[sourceRange]
                 guard !between.contains("\n"), !between.contains("."), !between.contains(":") else { continue }
                 if candidates[canonical] == nil && candidates.count >= 20_000 { continue }
-                let lower = text.index(first.range.lowerBound, offsetBy: -70, limitedBy: text.startIndex) ?? text.startIndex
-                let upper = text.index(last.range.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
-                let snippet = String(text[lower..<upper])
-                let rawLabel = String(between)
-                let label = canonicalLabels[canonical] ?? displayLabel(rawLabel, normalized: canonical, englishPlurals: rules.englishPlurals)
-                let evidence = KeywordEvidence(term: canonical, label: label, score: 1, pageNumber: page,
-                                               snippet: snippet, source: page == nil ? "filename" : "text")
-                var item = candidates[canonical] ?? Candidate(evidence: evidence)
+                guard !canonical.isEmpty, canonical.utf8.count <= DocumentInsights.maximumKeywordBytes else { continue }
+                var item = candidates[canonical] ?? Candidate()
                 item.count += 1
                 item.filename = item.filename || page == nil
-                if let page {
-                    item.pages.insert(page)
-                    if item.evidence.pageNumber == nil { item.evidence = evidence }
+                if let page { item.pages.insert(page) }
+                // A wide gap can make the whole match too long to quote. Keep its score
+                // and let the next usable occurrence supply the first page evidence.
+                if (item.evidence == nil || (page != nil && item.evidence?.pageNumber == nil)),
+                   between.utf8.count <= DocumentInsights.maximumSnippetBytes {
+                    let lower = text.index(first.range.lowerBound, offsetBy: -70, limitedBy: text.startIndex) ?? text.startIndex
+                    let upper = text.index(last.range.upperBound, offsetBy: 110, limitedBy: text.endIndex) ?? text.endIndex
+                    let context = text[lower..<upper]
+                    let raw = String(between)
+                    let snippet = context.utf8.count <= DocumentInsights.maximumSnippetBytes ? String(context) : raw
+                    let label = canonicalLabels[canonical] ?? displayLabel(raw, normalized: canonical, englishPlurals: rules.englishPlurals)
+                    let display = !label.isEmpty && label.utf8.count <= DocumentInsights.maximumKeywordBytes ? label : canonical
+                    item.evidence = KeywordEvidence(term: canonical, label: display, score: 1, pageNumber: page,
+                                                    snippet: snippet, source: page == nil ? "filename" : "text")
                 }
                 candidates[canonical] = item
             }
@@ -274,7 +282,7 @@ public enum KeywordExtractor {
         let spelled = englishPlurals ? normalizedPhrase(lowered) : lowered
         let label = spelled.prefix(1).uppercased() + spelled.dropFirst()
         // `validate` refuses a label over 160 bytes, and stacked marks can pass that where the term does not.
-        if label.utf8.count <= 160, normalize(spelled) == normalized { return label }
+        if label.utf8.count <= DocumentInsights.maximumKeywordBytes, normalize(spelled) == normalized { return label }
         return normalized.prefix(1).uppercased() + normalized.dropFirst()
     }
     private static let aliases = [
