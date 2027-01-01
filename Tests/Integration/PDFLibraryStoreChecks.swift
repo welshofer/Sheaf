@@ -73,6 +73,7 @@ private enum LibraryBeforePassages {
         defer { try? FileManager.default.removeItem(at: root) }
         try scansKeepPersonalFields(root.appendingPathComponent("Scans"))
         try mixedScanKeepsRecordIdentity(root.appendingPathComponent("MixedScan"))
+        try measuredMoveRestoresSize(root.appendingPathComponent("MeasuredMove"))
         try editsPersistAcrossLaunches(root.appendingPathComponent("Edits"))
         try passagesInExistingLibrary(root.appendingPathComponent("PassageMigration"))
         try await savedPassagesFollowTheirRecord(root.appendingPathComponent("Passages"))
@@ -1334,6 +1335,33 @@ private enum LibraryBeforePassages {
                     copy.id != originalID && copy.context.isEmpty && copy.title == "Z",
                     "A new copy displaced an existing PDF or inherited its notes")
         print("PASS: a mixed scan updates the right record and keeps a moved PDF separate from its new copy after reopening")
+    }
+
+    @MainActor private static func measuredMoveRestoresSize(_ directory: URL) throws {
+        let id: UUID
+        do {
+            let store = try PDFLibraryStore(storageDirectory: directory)
+            store.reconcile(observed: [try file("Then.pdf", digestA, bytes: 0)], scanIsComplete: true)
+            guard let record = store.documents.first else { throw Failure(description: "Missing move fixture") }
+            id = record.id
+            try require(store.update(record, title: "Mine", context: "Keep", tags: ["travel"], collectionIDs: []),
+                        "Could not annotate move fixture")
+            let moved = try file("Now.pdf", digestA, bytes: 250)
+            let partial = store.reconcile(observed: [moved], scanIsComplete: false)
+            try require(partial?.waiting == ["Now.pdf"] && !record.isMissing &&
+                        record.relativePath == "Then.pdf" && record.byteCount == 0, "A partial scan assumed a move")
+            let complete = store.reconcile(observed: [moved], scanIsComplete: true)
+            try require(complete?.moved.first?.id == id && store.document(id) === record && record.byteCount == 250,
+                        "A confirmed move kept an unknown size")
+        }
+        let reopened = try PDFLibraryStore(storageDirectory: directory)
+        guard let record = reopened.document(id) else { throw Failure(description: "Lost a moved record") }
+        try require(record.relativePath == "Now.pdf" && record.byteCount == 250 && record.title == "Mine" &&
+                    record.context == "Keep" && record.tags == ["travel"], "A moved PDF lost metadata on reopen")
+        let waiting = reopened.reconcile(observed: [try file("Cloud.pdf", nil, bytes: 250)], scanIsComplete: true)
+        try require(waiting?.waiting == ["Cloud.pdf"] && waiting?.missing.isEmpty == true && !record.isMissing,
+                    "A same-size unavailable file left the moved PDF marked missing")
+        print("PASS: a verified move restores an unknown size before the next scan checks for missing PDFs")
     }
 
     @MainActor private static func scansKeepPersonalFields(_ directory: URL) throws {
