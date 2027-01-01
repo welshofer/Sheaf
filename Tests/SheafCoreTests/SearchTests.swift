@@ -223,6 +223,12 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     #expect(TagNormalizer.normalize([" Photography ", "#photography", "", "#Service", "##"]) == ["Photography", "Service"])
 }
 
+@Test func longTagPrefixesKeepTheFirstSpellingAndWholeHashCharacters() {
+    let prefix = String(repeating: "# \t#\r\n#\u{A0}", count: 4_096)
+    #expect(TagNormalizer.normalize([prefix, prefix + "Café#  ", "café#", "Cafe#"]) == ["Café#", "Cafe#"])
+    #expect(TagNormalizer.normalize(["##️⃣", "# #\u{301}", "# \u{301}abc"]) == ["#️⃣", "#\u{301}", "\u{301}abc"])
+}
+
 @Test func tagsKeepAHashAnywhereButTheirStart() {
     // Only the '#'s at a tag's start, the mark a search puts before a tag, are dropped.
     #expect(TagNormalizer.normalize(["C#", "#F#", "##", " #Service "]) == ["C#", "F#", "Service"])

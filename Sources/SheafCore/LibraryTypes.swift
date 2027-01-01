@@ -200,8 +200,19 @@ public enum TagNormalizer {
     public static func normalize(_ tags: [String]) -> [String] {
         var seen = Set<String>()
         return tags.compactMap { raw in
-            var tag = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-            while tag.hasPrefix("#") { tag = tag.dropFirst().trimmingCharacters(in: .whitespacesAndNewlines) }
+            let spaces = CharacterSet.whitespacesAndNewlines
+            var tag = raw.trimmingCharacters(in: spaces)
+            if tag.hasPrefix("#") {
+                // The end is already trimmed. Walk the prefix without copying each suffix.
+                // Match whole hash characters, but trim whitespace by scalar as Foundation does.
+                var rest = tag[...]
+                repeat {
+                    let scalars = rest.dropFirst().unicodeScalars
+                    let start = scalars.firstIndex { !spaces.contains($0) } ?? scalars.endIndex
+                    rest = rest[start...]
+                } while rest.hasPrefix("#")
+                tag = String(rest)
+            }
             guard !tag.isEmpty, seen.insert(tag.lowercased()).inserted else { return nil }
             return tag
         }
