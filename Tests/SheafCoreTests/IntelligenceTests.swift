@@ -39,6 +39,30 @@ private let insightDigest = String(repeating: "a", count: 64)
     }
 }
 
+@Test func keywordSamplingStopsAtTheGraphemeLimitAndObservesCancellation() async throws {
+    let prefix = String(repeating: " ", count: 5_999) + "🧑‍🌾"
+    for suffix in ["", "e\u{301}"] {
+        let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Guide.pdf",
+                                                   pages: [.init(number: 1, text: prefix + suffix)])
+        #expect(result.textWasTruncated == !suffix.isEmpty)
+    }
+    let task = Task { () throws -> Int in
+        var reads = 0
+        do {
+            _ = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Guide.pdf",
+                                             totalPages: 128, hasText: true) { index in
+                reads += 1
+                if index == 0 { withUnsafeCurrentTask { $0?.cancel() } }
+                return ExtractedPage(number: index + 1, text: "Leica")
+            }
+            Issue.record("Cancelled keyword sampling completed")
+        } catch is CancellationError { }
+        return reads
+    }
+    let reads = try await task.value
+    #expect(reads == 1)
+}
+
 @Test func intelligenceSamplesLongDocumentsAndRetainsLateEvidence() throws {
     let pages = (1...1_000).map { number in
         ExtractedPage(number: number, text: number == 1_000 ? "Leica Leica Leica photography photography photography" : "Ordinary content without a recurring subject.")

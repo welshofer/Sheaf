@@ -88,14 +88,16 @@ public enum KeywordExtractor {
         let indices = sampledIndices(count: totalPages)
         var truncated = indices.count < totalPages
         let samples = try indices.map { index in
+            try Task.checkCancellation()
             let page = try pageAt(index)
-            let sample = String(page.text.prefix(6_000))
-            truncated = truncated || sample.count < page.text.count
-            return (page.number, sample)
+            let sample = page.text.prefix(6_000)
+            truncated = truncated || sample.endIndex != page.text.endIndex
+            return (page.number, String(sample))
         }
         var repeatedLines: [String: Int] = [:]
         var repeatedEdges: [String: Int] = [:]
         for (_, sample) in samples {
+            try Task.checkCancellation()
             let lines = Set(sample.split(whereSeparator: \.isNewline).map { normalize(String($0).trimmingCharacters(in: .whitespaces)) }.filter { $0.count >= 30 })
             for line in lines { repeatedLines[line, default: 0] += 1 }
             // A running header or footer sits at a page edge, is often short, and may carry the page number.
