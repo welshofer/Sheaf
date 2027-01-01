@@ -153,14 +153,22 @@ public enum SearchSuggestions {
         /// `tags` is every tag of every PDF, repeats included; they are how use is counted.
         public init(_ tags: [String]) {
             var places: [String: Int] = [:]
+            var firstSpellings: [String: Int] = [:]
             var uses: [Use] = []
             for tag in tags {
+                // Repeated labels across PDFs need no further folding. Canonically
+                // equivalent spellings can share a Swift key, so compare bytes too.
+                if let place = firstSpellings[tag], uses[place].tag.utf8.elementsEqual(tag.utf8) {
+                    uses[place].count += 1
+                    continue
+                }
                 let key = SearchEngine.normalize(tag)
                 guard !key.isEmpty else { continue }
                 if let place = places[key] {
                     uses[place].count += 1
                 } else {
                     places[key] = uses.count
+                    firstSpellings[tag] = uses.count
                     uses.append(Use(key: key, tag: tag, count: 1))
                 }
             }

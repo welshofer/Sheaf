@@ -1154,6 +1154,17 @@ func quotedCaptureDateTextRemainsLiteral(_ phrase: String) {
     #expect(SearchQuery.tagFilter(for: "   ") == nil)
 }
 
+@Test func repeatedTagSuggestionsPreserveTheFirstSpellingAndFrequency() {
+    let first = "Cafe\u{301}"
+    let tags = [first, "Else", "東京", "café", "東京", "Else", first, "東京", "Tokyo", "東京", "\u{AD}"]
+    let counts = SearchSuggestions.TagCounts(tags)
+    let all = SearchSuggestions.tagCompletions(for: "#") { counts }
+    #expect(all.map(\.tag) == ["東京", first, "Else", "Tokyo"])
+    #expect(all.dropFirst().first?.tag.utf8.elementsEqual(first.utf8) == true)
+    let filtered = SearchSuggestions.tagCompletions(for: "#CAFE #", limit: 2) { counts }
+    #expect(filtered.map(\.completion) == ["#CAFE #東京 ", "#CAFE #Else "])
+}
+
 @Test func tagSuggestionsCompleteTheHashWordBeingTyped() {
     let tags = ["reading", "Reading", "receipts", "to read", "taxes", "re"]
     let offered = SearchSuggestions.tagCompletions(for: "tax #re", tags: tags)
