@@ -715,9 +715,12 @@ final class PDFLibraryStore {
 
     static func sharedStem(_ filename: String) -> String {
         let name = URL(fileURLWithPath: filename).deletingPathExtension().lastPathComponent
-        guard let dash = name.firstIndex(of: "-"), !name[..<dash].isEmpty,
-              name[..<dash].allSatisfy(\.isNumber) else { return name }
-        return String(name[name.index(after: dash)...])
+        // A leading mark or joiner can form one Character with the batch
+        // separator. Remove only the literal hyphen after the number.
+        let scalars = name.unicodeScalars
+        guard let dash = scalars.firstIndex(of: "-"), dash != scalars.startIndex,
+              String(scalars[..<dash]).allSatisfy(\.isNumber) else { return name }
+        return String(scalars[scalars.index(after: dash)...])
     }
 
     /// What a retry finds of a PDF that an earlier add copied into the folder.

@@ -3850,6 +3850,28 @@ enum PDFFolderChecks {
         let reports = store.documents.map { PDFFolder.caseFolded($0.relativePath) }.filter { $0.hasPrefix("report") }
         try require(reports.sorted() == ["report 2.pdf", "report.pdf"], "A batch reused a folded file name")
 
+        let marked = ["\u{301}Plate", "\u{200D}Sketch", "\u{200C}Chart", "\u{FE0F}Map"]
+        let batchID = UUID(), batch = inbox.appendingPathComponent(batchID.uuidString)
+        var attachments = [String]()
+        for (index, stem) in marked.enumerated() {
+            let name = IntakeEnvelope.attachmentFilename(index: index, stem: stem, pathExtension: "pdf")
+            try require(PDFLibraryStore.sharedStem(name).utf8.elementsEqual(stem.utf8),
+                        "The share position leaked into a name beginning with a mark")
+            try write(stem, to: batch.appendingPathComponent(name))
+            attachments.append(name)
+        }
+        try JSONEncoder().encode(IntakeEnvelope(id: batchID, context: "Figures", filenames: attachments))
+            .write(to: batch.appendingPathComponent("manifest.json"))
+        await session.addSharedItems()
+        for stem in marked {
+            let path = stem + ".pdf"
+            let saved = store.documents.first { $0.relativePath == path }
+            try require(try saved?.context == "Figures" && Data(contentsOf: files.appendingPathComponent(path)) == Data(stem.utf8),
+                        "The attachment was not saved with its original name and contents")
+        }
+        try require(PDFLibraryStore.sharedStem("12-2026-Map.PDF") == "2026-Map" &&
+                    PDFLibraryStore.sharedStem("A-Map.pdf") == "A-Map", "A share lost part of the original stem")
+
         // A rename from .txt to .pdf could otherwise go unnoticed during a copy.
         try write("outside", to: files.appendingPathComponent("Other.txt"))
         await store.scanFolder()
