@@ -509,11 +509,54 @@ private final class PageTextDatabase {
             return result
         } catch { try? execute("ROLLBACK"); throw error }
     }
+    private func insert(_ pages: [ExtractedPage], after source: PageTextRevision) throws -> (bytes: Int, readable: Bool) {
+        var bytes = source.textBytes
+        var readable = source.hasReadableText
+        guard !pages.isEmpty else { return (bytes, readable) }
+
+        // A full reread can restore a damaged body shared by several pages.
+        // Leave healthy duplicates untouched, including empty pages.
+        let body = try statement("""
+            INSERT INTO bodies(digest,body) VALUES(?,?)
+            ON CONFLICT(digest) DO UPDATE SET body=excluded.body
+            WHERE bodies.body IS NOT excluded.body
+            """)
+        defer { sqlite3_finalize(body) }
+        let mapping = try statement("INSERT INTO pages(generation,number,digest) VALUES(?,?,?)", [source.generation])
+        defer { sqlite3_finalize(mapping) }
+
+        for (offset, page) in pages.enumerated() {
+            try Task.checkCancellation()
+            guard page.number == source.count + offset + 1 else { throw PageTextError.invalidCheckpoint }
+            bytes += page.text.utf8.count
+            guard bytes <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
+            readable = readable || !page.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let data = Data(page.text.utf8)
+            let digest = PageTextDigest.hex(data)
+            let length = Int32(digest.utf8.count)
+            let bound = data.isEmpty ? sqlite3_bind_zeroblob(body, 2, 0) : data.withUnsafeBytes {
+                sqlite3_bind_blob(body, 2, $0.baseAddress, Int32($0.count), transient)
+            }
+            guard bound == SQLITE_OK,
+                  sqlite3_bind_text(body, 1, digest, length, transient) == SQLITE_OK,
+                  sqlite3_bind_int64(mapping, 2, Int64(page.number)) == SQLITE_OK,
+                  sqlite3_bind_text(mapping, 3, digest, length, transient) == SQLITE_OK else {
+                throw PageTextError.unavailable
+            }
+            let stored = sqlite3_step(body)
+            guard stored == SQLITE_DONE else { throw failure(stored) }
+            sqlite3_reset(body)
+            sqlite3_clear_bindings(body)
+            let mapped = sqlite3_step(mapping)
+            guard mapped == SQLITE_DONE else { throw failure(mapped) }
+            sqlite3_reset(mapping) // The generation stays bound for the entire batch.
+        }
+        return (bytes, readable)
+    }
+
     func append(_ pages: [ExtractedPage], to source: PageTextRevision, revision: String = UUID().uuidString,
                 reusingExistingRevision: Bool = false) throws -> PageTextRevision {
         try Task.checkCancellation()
-        var bytes = source.textBytes
-        var readable = source.hasReadableText
         try execute("BEGIN IMMEDIATE")
         do {
             // Independent stores can both miss the first lookup while reopening a
@@ -523,29 +566,7 @@ private final class PageTextDatabase {
                 try Task.checkCancellation(); try execute("COMMIT")
                 return existing
             }
-            for (offset, page) in pages.enumerated() {
-                try Task.checkCancellation()
-                guard page.number == source.count + offset + 1 else { throw PageTextError.invalidCheckpoint }
-                bytes += page.text.utf8.count
-                guard bytes <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
-                readable = readable || !page.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                let data = Data(page.text.utf8)
-                let digest = PageTextDigest.hex(data)
-                // A full reread can restore a damaged body shared by several pages.
-                // Leave healthy duplicates untouched, including empty pages.
-                let query = try statement("""
-                    INSERT INTO bodies(digest,body) VALUES(?,?)
-                    ON CONFLICT(digest) DO UPDATE SET body=excluded.body
-                    WHERE bodies.body IS NOT excluded.body
-                    """, [digest])
-                defer { sqlite3_finalize(query) }
-                let bound = data.withUnsafeBytes { sqlite3_bind_blob(query, 2, $0.baseAddress, Int32($0.count), transient) }
-                if data.isEmpty { sqlite3_bind_zeroblob(query, 2, 0) }
-                guard bound == SQLITE_OK else { throw PageTextError.unavailable }
-                let code = sqlite3_step(query)
-                guard code == SQLITE_DONE else { throw failure(code) }
-                try run("INSERT INTO pages(generation,number,digest) VALUES(?,?,?)", [source.generation, String(page.number), digest])
-            }
+            let (bytes, readable) = try insert(pages, after: source)
             let result = PageTextRevision(databaseURL: url, generation: source.generation, revision: revision,
                 count: source.count + pages.count, textBytes: bytes, hasReadableText: readable)
             try record(result); try Task.checkCancellation(); try execute("COMMIT")

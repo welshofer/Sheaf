@@ -61,6 +61,50 @@ enum PDFIndexerChecks {
         return (store, indexer)
     }
 
+    private static func batchWritesAreAtomic(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let url = root.appendingPathComponent("Batch.sqlite")
+        let store = PageTextStore(url: url)
+        let empty = try await store.begin(from: nil)
+        let start = try await store.append([], to: empty)
+        let pages = ["cafe\u{301}\0🌲", "", "Oak", "", "Oak"].enumerated().map {
+            ExtractedPage(number: $0.offset + 1, text: $0.element)
+        }
+        func execute(_ sql: String) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            try require(sqlite3_open_v2(start.databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK, "Could not check the batch fixture")
+        }
+        try execute("""
+            CREATE TRIGGER stop_batch BEFORE INSERT ON pages WHEN NEW.number=3
+            BEGIN SELECT RAISE(ABORT,'Stop after the third body'); END;
+            """)
+        do {
+            _ = try await store.append(pages, to: start)
+            throw Failure(description: "A failed page mapping reported success")
+        } catch PageTextError.unavailable {}
+        try execute("DROP TRIGGER stop_batch")
+        do {
+            var db: OpaquePointer?, query: OpaquePointer?
+            defer { sqlite3_finalize(query); sqlite3_close(db) }
+            let counts = "SELECT (SELECT COUNT(*) FROM bodies),(SELECT COUNT(*) FROM pages),(SELECT COUNT(*) FROM revisions)"
+            try require(sqlite3_open_v2(start.databaseURL.path, &db, SQLITE_OPEN_READONLY, nil) == SQLITE_OK &&
+                        sqlite3_prepare_v2(db, counts, -1, &query, nil) == SQLITE_OK && sqlite3_step(query) == SQLITE_ROW &&
+                        sqlite3_column_int(query, 0) == 0 && sqlite3_column_int(query, 1) == 0 &&
+                        sqlite3_column_int(query, 2) == 2, "A failed batch changed the two empty checkpoints")
+        }
+        let saved = try await store.append(pages, to: start)
+        guard let snapshot = try await PageTextStore(url: url).snapshot(revision: saved.revision) else {
+            throw Failure(description: "Could not reopen the batch")
+        }
+        let result = try PageTextReader(snapshot).window(startingAt: 0)
+        try require(result == pages && result.map { Data($0.text.utf8) } == pages.map { Data($0.text.utf8) } &&
+                    snapshot.textBytes == pages.reduce(0) { $0 + $1.text.utf8.count } && snapshot.hasReadableText,
+                    "Batch lost page numbers, text or totals")
+        print("PASS: a failed page mapping rolls back the batch and a retry preserves every page")
+    }
+
     private static func rereadRepairsSharedText(root: URL) async throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = PageTextStore(url: root.appendingPathComponent("Reread.sqlite"))
@@ -1350,6 +1394,7 @@ enum PDFIndexerChecks {
 
     static func run(root: URL) async throws {
         try savedPageDigestFormat()
+        try await batchWritesAreAtomic(root: root.appendingPathComponent("BatchWrites"))
         try await rereadRepairsSharedText(root: root.appendingPathComponent("RereadText"))
         try await savedPageTotalsMustBeValid(root: root.appendingPathComponent("SavedPageTotals"))
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
