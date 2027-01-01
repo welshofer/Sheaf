@@ -175,47 +175,73 @@ actor PersistentSearchIndex {
         try autoreleasepool {
             try execute("BEGIN IMMEDIATE")
             do {
-                let existing = try statement("SELECT rowid,number,digest FROM page_keys WHERE document=?", values: [id.uuidString])
+                let document = id.uuidString
+                let existing = try statement("SELECT rowid,number,digest FROM page_keys WHERE document=?", values: [document])
                 defer { sqlite3_finalize(existing) }
                 var rows: [Int: (row: Int64, digest: String)] = [:]
                 var status = sqlite3_step(existing)
                 while status == SQLITE_ROW {
+                    try Task.checkCancellation()
                     rows[Int(sqlite3_column_int(existing, 1))] = (sqlite3_column_int64(existing, 0), text(existing, 2))
                     status = sqlite3_step(existing)
                 }
                 guard status == SQLITE_DONE else { throw failure(status) }
                 let insert = try statement("INSERT INTO pages(body,document,number,original) VALUES(?,?,?,?)")
                 defer { sqlite3_finalize(insert) }
+                let key = try statement("INSERT INTO page_keys(document,number,digest,rowid) VALUES(?,?,?,?)", values: [document])
+                defer { sqlite3_finalize(key) }
+                let deletePage = try statement("DELETE FROM pages WHERE rowid=?")
+                defer { sqlite3_finalize(deletePage) }
+                let deleteKey = try statement("DELETE FROM page_keys WHERE rowid=?")
+                defer { sqlite3_finalize(deleteKey) }
+                let deletes = [deletePage, deleteKey]
                 let db = try database()
                 for offset in 0..<count {
                     try Task.checkCancellation()
                     try autoreleasepool {
-                    let page = try pageAt(offset)
-                    guard !page.text.isEmpty else { return }
-                    let digest = PageTextDigest.hex(Data(page.text.utf8))
-                    if let old = rows.removeValue(forKey: page.number) {
-                        if old.digest == digest { return }
-                        try run("DELETE FROM pages WHERE rowid=?", [String(old.row)])
-                        try run("DELETE FROM page_keys WHERE rowid=?", [String(old.row)])
-                    }
-                    sqlite3_reset(insert); sqlite3_clear_bindings(insert)
-                    let values = [SearchEngine.normalize(page.text), id.uuidString, String(page.number), page.text]
-                    for (offset, value) in values.enumerated() {
-                        guard sqlite3_bind_text(insert, Int32(offset + 1), value, Int32(value.utf8.count), transient) == SQLITE_OK else { throw SearchIndexError.unavailable }
-                    }
-                    let inserted = sqlite3_step(insert)
-                    guard inserted == SQLITE_DONE else { throw failure(inserted) }
-                    try run("INSERT INTO page_keys(document,number,digest,rowid) VALUES(?,?,?,?)", [id.uuidString, String(page.number), digest, String(sqlite3_last_insert_rowid(db))])
+                        let page = try pageAt(offset)
+                        guard !page.text.isEmpty else { return }
+                        let digest = PageTextDigest.hex(Data(page.text.utf8))
+                        if let old = rows.removeValue(forKey: page.number) {
+                            if old.digest == digest { return }
+                            try removePage(old.row, using: deletes)
+                        }
+                        sqlite3_reset(insert); sqlite3_clear_bindings(insert)
+                        let values = [SearchEngine.normalize(page.text), document, String(page.number), page.text]
+                        for (offset, value) in values.enumerated() {
+                            guard sqlite3_bind_text(insert, Int32(offset + 1), value, Int32(value.utf8.count), transient) == SQLITE_OK else {
+                                throw SearchIndexError.unavailable
+                            }
+                        }
+                        let inserted = sqlite3_step(insert)
+                        guard inserted == SQLITE_DONE else { throw failure(inserted) }
+                        let row = sqlite3_last_insert_rowid(db)
+                        // Reset keeps the document bound throughout this refresh.
+                        sqlite3_reset(key)
+                        guard sqlite3_bind_int64(key, 2, Int64(page.number)) == SQLITE_OK,
+                              sqlite3_bind_text(key, 3, digest, Int32(digest.utf8.count), transient) == SQLITE_OK,
+                              sqlite3_bind_int64(key, 4, row) == SQLITE_OK else { throw SearchIndexError.unavailable }
+                        let keyed = sqlite3_step(key)
+                        guard keyed == SQLITE_DONE else { throw failure(keyed) }
                     }
                 }
                 for old in rows.values {
-                    try run("DELETE FROM pages WHERE rowid=?", [String(old.row)])
-                    try run("DELETE FROM page_keys WHERE rowid=?", [String(old.row)])
+                    try Task.checkCancellation()
+                    try removePage(old.row, using: deletes)
                 }
-                try run("INSERT OR REPLACE INTO documents(id,revision) VALUES(?,?)", [id.uuidString, revision])
+                try run("INSERT OR REPLACE INTO documents(id,revision) VALUES(?,?)", [document, revision])
                 try Task.checkCancellation()
                 try execute("COMMIT")
             } catch { try? execute("ROLLBACK"); throw error }
+        }
+    }
+
+    private func removePage(_ row: Int64, using statements: [OpaquePointer]) throws {
+        for query in statements {
+            sqlite3_reset(query)
+            guard sqlite3_bind_int64(query, 1, row) == SQLITE_OK else { throw SearchIndexError.unavailable }
+            let result = sqlite3_step(query)
+            guard result == SQLITE_DONE else { throw failure(result) }
         }
     }
 
