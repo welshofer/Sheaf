@@ -826,7 +826,8 @@ final class PDFLibraryStore {
                     .filter { !$0.isEmpty }
             }
             let have = paragraphs(record.context), want = paragraphs(sharedNote)
-            guard !have.indices.contains(where: { have[$0...].starts(with: want) }) else { return true }
+            // Match the entire note without restarting a long repeated prefix at every paragraph.
+            guard have.firstRange(of: want) == nil else { return true }
             merged = record.context + "\n\n" + sharedNote
         }
         return update(record, title: record.title, context: merged, tags: record.tags,

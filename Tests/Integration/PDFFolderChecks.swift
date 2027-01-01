@@ -2646,6 +2646,19 @@ enum PDFFolderChecks {
         _ = await store.addPDF(from: incoming, suggestedName: "Noted", context: "First line\n\nSecond line")
         try require(record.context == "Sent by Sam\n\nSigned copy\n\nLooks fine\n\nok\n\nFirst line\n\nSecond line" &&
                     store.documents.count == 1, "A retried note of two paragraphs was added twice")
+        // The first possible start overlaps the match. A retry with a composed
+        // accent must keep the exact original bytes, including the decomposed accent.
+        let repeated = "A\n\nA\n\nA\n\nCafe\u{301}"
+        let original = record.context + "\n\n" + repeated
+        _ = await store.addPDF(from: incoming, suggestedName: "Noted", context: repeated)
+        _ = await store.addPDF(from: incoming, suggestedName: "Noted", context: "A\n\nA\n\nCafé")
+        try require(record.context.utf8.elementsEqual(original.utf8), "An overlapping retry changed the original notes")
+        let different = "A\n\nA\n\nSigned copy"
+        for _ in 0..<2 {
+            _ = await store.addPDF(from: incoming, suggestedName: "Noted", context: different)
+        }
+        try require(record.context.utf8.elementsEqual((original + "\n\n" + different).utf8) && store.documents.count == 1,
+                    "Paragraphs in a different order were lost or duplicated")
         try require(await store.renameFile(of: record, to: "Maps") && record.titleIsCustom && record.title == "Atlas",
                     "A shared note made the custom title follow the file name")
         print("PASS: a shared note is kept when the PDF already has notes and preserves a custom title")
