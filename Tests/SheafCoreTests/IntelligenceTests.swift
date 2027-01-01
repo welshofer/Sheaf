@@ -81,6 +81,18 @@ private let insightDigest = String(repeating: "a", count: 64)
     #expect(ranking.documents.allSatisfy { $0.evidence == phrase })
 }
 
+@Test func keywordPhrasesKeepFilteredPrefixesAndPluralEndings() throws {
+    let line = "Large language models. Valley maps. Orchard berries. Neural networks. Natural language processing."
+    let pages = (1...2).map { ExtractedPage(number: $0, text: line) }
+    let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Guide.pdf", pages: pages)
+    try result.validate(originalSHA256: insightDigest, pages: pages)
+    let terms = Set(result.keywords.map(\.term))
+    for term in ["large language models", "valley map", "orchard berry", "neural networks", "natural language processing"] {
+        #expect(terms.contains(term))
+    }
+    #expect(result.keywords.allSatisfy { $0.pageNumber == 1 && line.contains($0.snippet) })
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)

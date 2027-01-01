@@ -187,10 +187,18 @@ public enum KeywordExtractor {
         let tokens = tokenize(text)
         for index in tokens.indices {
             if index % 256 == 0 { try Task.checkCancellation() }
+            var phrase = ""
+            var needsSpacing = false
             for length in 1...min(3, tokens.count - index) {
                 let slice = tokens[index..<(index + length)]
-                let phrase = slice.map(\.normalized).joined(separator: " ")
-                let canonical = aliases[phrase] ?? (rules.englishPlurals ? normalizedPhrase(phrase) : phrase)
+                // Even a rejected prefix can begin an alias such as "large language models".
+                let word = tokens[index + length - 1].normalized
+                if length > 1 { phrase.append(" ") }
+                phrase.append(word)
+                // The English transform collapses spaces and only changes words ending in s.
+                needsSpacing = needsSpacing || word.isEmpty || word.utf8.contains(0x20)
+                let adjust = rules.englishPlurals && (needsSpacing || phrase.hasSuffix("s"))
+                let canonical = aliases[phrase] ?? (adjust ? normalizedPhrase(phrase) : phrase)
                 let isKnown = canonicalLabels[canonical] != nil
                 if length == 1 && genericSingleWords.contains(canonical) { continue }
                 if ["processing system", "real world"].contains(canonical) { continue }
