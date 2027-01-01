@@ -51,7 +51,20 @@ public struct SearchQuery: Sendable {
     public func matchesMetadata(_ document: SearchDocument) -> Bool {
         guard matchesKindAndDate(document) else { return false }
         guard !tags.isEmpty else { return true }
-        return matchesTags(document.tags.map(SearchEngine.normalize), document.automaticTags.map(SearchEngine.normalize))
+        let (personal, automatic) = filterTags(in: document)
+        return matchesTags(personal, automatic)
+    }
+
+    // Filter-only comparisons need just the winning source for a single tag.
+    // Personal tags take priority. Page evidence is still read from the full document.
+    fileprivate func filterTags(in document: SearchDocument) -> ([String], [String]) {
+        guard let tag = tags.first else { return ([], []) }
+        if tags.count == 1 {
+            if document.tags.contains(where: { SearchEngine.normalize($0) == tag }) { return ([tag], []) }
+            if document.automaticTags.contains(where: { SearchEngine.normalize($0) == tag }) { return ([], [tag]) }
+            return ([], [])
+        }
+        return (document.tags.map(SearchEngine.normalize), document.automaticTags.map(SearchEngine.normalize))
     }
 
     fileprivate func matchesKindAndDate(_ document: SearchDocument) -> Bool {
@@ -257,12 +270,12 @@ public enum SearchEngine {
     ) rethrows -> [SearchHit] {
         guard parsed.validationMessage == nil else { return [] }
         let tags = parsed.tags, terms = parsed.terms
-        let needsTags = !tags.isEmpty || !terms.isEmpty
 
         let ranked: [(SearchHit, Date)] = try documents.compactMap { document in
             guard !Task.isCancelled, parsed.matchesKindAndDate(document) else { return nil }
-            let normalizedTags = needsTags ? document.tags.map(normalize) : []
-            let automaticTags = needsTags ? document.automaticTags.map(normalize) : []
+            let (normalizedTags, automaticTags) = terms.isEmpty
+                ? parsed.filterTags(in: document)
+                : (document.tags.map(normalize), document.automaticTags.map(normalize))
             guard parsed.matchesTags(normalizedTags, automaticTags) else { return nil }
 
             // Browsing and tag/type filters must never decode or normalize document bodies.

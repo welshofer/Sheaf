@@ -59,6 +59,22 @@ private func item(title: String = "Service receipt", context: String = "", tags:
     }
 }
 
+@Test func singleTagKeepsPersonalAttributionAndAutomaticEvidence() {
+    var paper = item(tags: ["CAFÉ", "map"])
+    paper.automaticTags = ["cafe", "orchard"]
+    paper.automaticTagEvidence = [.init(term: "café", label: "Coffee", score: 5, pageNumber: 7,
+                                       snippet: "Evidence", source: "text")]
+    let hit = SearchEngine.search("#cafe", in: [paper]).first
+    #expect(hit?.reason == "Matched tags")
+    #expect(hit?.pageNumber == 7)
+    #expect(hit?.excerpt == "Evidence")
+    #expect(SearchEngine.search("#cafe orchard", in: [paper]).first?.score == 5)
+    paper.tags = []
+    #expect(SearchQuery("#cafe").matchesMetadata(paper))
+    #expect(!SearchQuery("#cafe #map").matchesMetadata(paper))
+    #expect(SearchEngine.search("#cafe", in: [paper]).first?.sheafReason == "Matched suggested keywords")
+}
+
 @Test func retrievesWordsFromPersonalContext() {
     let document = item(context: "Service for the Leica before our trip")
     let hits = SearchEngine.search("Leica trip", in: [document])
