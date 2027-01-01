@@ -1615,10 +1615,14 @@ private enum LibraryBeforePassages {
 
             let opened = snapshot()
             var typed = opened
-            typed.collectionIDs = [old.id, second.id]
+            typed.collectionIDs = [old.id, second.id, UUID()] // A stale draft can include a deleted ID.
+            try require(store.editorCollectionIDs([], current: opened.collectionIDs) == [recent.id],
+                        "An empty edit dropped the current archived membership")
             try require(store.setCollectionMembership(true, of: paper, in: third), "Could not edit another active group")
+            let beforeConflict = store.revision
             try require(store.update(paper, baseline: opened, edited: typed) == [.collections]
-                        && Set(paper.collectionIDs) == [recent.id, first.id, third.id], "A live conflict was lost")
+                        && store.revision == beforeConflict && Set(paper.collectionIDs) == [recent.id, first.id, third.id],
+                        "A live conflict was lost or changed the library")
             // Keep my edit puts today's saved IDs into the baseline and keeps the typed IDs.
             let current = snapshot()
             expected = [recent.id, second.id]
