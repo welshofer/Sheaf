@@ -929,12 +929,25 @@ final class PDFLibraryIndexer {
                 if !incremental && !searchErrorCameFromSearch { searchIndexError = nil }
                 return
             }
+            var skippedDamagedText = false
             for id in pending {
                 guard canWork else { return }
-                guard let document = store.document(id),
-                      let snapshot = try await textSnapshot(for: document) else { continue }
-                guard canWork else { return }
-                try await searchIndex.update(id: id, snapshot: snapshot)
+                guard let document = store.document(id) else { continue }
+                let snapshot: PageTextSnapshot
+                do {
+                    guard let saved = try await textSnapshot(for: document) else { continue }
+                    snapshot = saved
+                    guard canWork else { return }
+                    try await searchIndex.update(id: id, snapshot: snapshot)
+                } catch PageTextError.invalidCheckpoint {
+                    // This PDF's own saved text failed validation. Its revision stays
+                    // pending, but the other PDFs can still be made searchable.
+                    guard canWork, !searchCacheDamaged else { return }
+                    skippedDamagedText = true
+                    searchIndexError = PageTextError.invalidCheckpoint.localizedDescription
+                    searchErrorCameFromSearch = false
+                    continue
+                }
                 // A search found the cache damaged meanwhile. Nothing more is counted as held by
                 // it, and the run that search asked for rebuilds it.
                 guard !searchCacheDamaged else { return }
@@ -946,6 +959,7 @@ final class PDFLibraryIndexer {
                     announced = .now
                 }
             }
+            guard !skippedDamagedText else { return }
             searchIndexError = nil
             searchErrorCameFromSearch = false
             indexedTextRevision += 1

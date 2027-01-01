@@ -1249,6 +1249,59 @@ enum PDFIndexerChecks {
         try rows([])
     }
 
+    private static func refreshSkipsDamagedText(root: URL) async throws {
+        let files = root.appendingPathComponent("Papers"), library = root.appendingPathComponent("Library")
+        let suite = "Sheaf.SearchRecovery." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        for number in 1...3 {
+            try write("Alder\u{0C}Watercress \(number)", to: files.appendingPathComponent("Book\(number).pdf"))
+        }
+        var (store, indexer) = try open(library, suite: suite)
+        try require(await store.connectFolder(files), "Could not scan the search recovery fixtures")
+        indexer.start()
+        await indexer.waitUntilIdle()
+        indexer.pause()
+        await indexer.stop()
+
+        func change(_ url: URL, _ sql: String, rows: Int32) throws {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            try require(sqlite3_open_v2(url.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK && sqlite3_changes(db) == rows,
+                        "Could not prepare the search recovery fixture")
+        }
+        let cache = PDFLibraryIndexer.searchCacheURL(in: library)
+        try change(cache, "UPDATE documents SET revision='stale'", rows: 3)
+        (store, indexer) = try open(library, suite: suite)
+        await store.scanFolder()
+        await indexer.waitUntilIdle()
+        guard let damaged = store.documents.first, let revision = damaged.textRevision else {
+            throw Failure(description: "No saved text to damage")
+        }
+        try change(library.appendingPathComponent("PageText.leased-v2.sqlite"), """
+            UPDATE bodies SET body=x'626164' WHERE digest=(
+                SELECT digest FROM pages WHERE number=2 AND generation=(
+                    SELECT generation FROM revisions WHERE revision='\(revision)'))
+            """, rows: 1)
+        indexer.resume()
+        await indexer.waitUntilIdle()
+        let hits = await indexer.search("watercress")
+        let revisions = try await PersistentSearchIndex(url: cache).revisions()
+        try require(revisions[damaged.id] == "stale" && indexer.searchCacheMissingCount == 1 &&
+                    indexer.searchIndexError == PageTextError.invalidCheckpoint.localizedDescription &&
+                    hits.count == 2 && hits.allSatisfy { $0.id != damaged.id && $0.pageNumber == 2 },
+                    "Damaged saved text blocked healthy page hits, exposed stale text or lost its warning")
+
+        indexer.retry(damaged)
+        await indexer.waitUntilIdle()
+        let restored = await indexer.search("watercress")
+        try require(restored.count == 3 && restored.allSatisfy { $0.pageNumber == 2 } &&
+                    indexer.searchCacheMissingCount == 0 && indexer.searchIndexError == nil,
+                    "A successful reread left search incomplete")
+        await indexer.stop()
+        print("PASS: damaged text leaves only that PDF missing from search until a successful reread")
+    }
+
     private static func trigramEvidenceAcrossDocuments(root: URL) async throws {
         let url = root.appendingPathComponent("search.sqlite")
         let index = PersistentSearchIndex(url: url)
@@ -1400,6 +1453,7 @@ enum PDFIndexerChecks {
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
         try await incrementalIndexing(root: root.appendingPathComponent("IncrementalIndexing"))
+        try await refreshSkipsDamagedText(root: root.appendingPathComponent("SearchRecovery"))
         try await trigramEvidenceAcrossDocuments(root: root.appendingPathComponent("TrigramSearch"))
         try await shortSearchStopsAtTheFirstPage(root: root.appendingPathComponent("ShortSearch"))
         try await forgottenSearchRows(root: root.appendingPathComponent("ForgetSearch"))
