@@ -1105,12 +1105,22 @@ final class PDFLibraryStore {
     /// contain a choice that has since been archived or deleted. Use the
     /// same choices for the conflict preview and for Save.
     func editorCollectionIDs(_ selected: Set<UUID>, current: Set<UUID>) -> Set<UUID> {
-        var result = Set<UUID>()
+        editorMemberships(baseline: [], edited: selected, current: current).edited
+    }
+
+    // Resolve all sides of the edit from the same read of each live collection.
+    private func editorMemberships(baseline: Set<UUID>, edited: Set<UUID>, current: Set<UUID>)
+        -> (baseline: Set<UUID>, edited: Set<UUID>, current: Set<UUID>) {
+        var opened = Set<UUID>(), typed = Set<UUID>(), saved = Set<UUID>()
         for collection in collections {
             let id = collection.id
-            if (collection.isArchived ? current : selected).contains(id) { result.insert(id) }
+            let isMember = current.contains(id)
+            if isMember { saved.insert(id) }
+            let archived = collection.isArchived
+            if archived ? isMember : baseline.contains(id) { opened.insert(id) }
+            if archived ? isMember : edited.contains(id) { typed.insert(id) }
         }
-        return result
+        return (opened, typed, saved)
     }
 
     /// Saves an editor's changes over whatever is current. Fields the editor did
@@ -1126,14 +1136,15 @@ final class PDFLibraryStore {
     @discardableResult
     func update(_ document: PDFRecord, baseline: MetadataEdit, edited: MetadataEdit) -> Set<MetadataEdit.Field>? {
         guard canChange(document) else { return nil }
-        let currentIDs = Set(document.collectionIDs).intersection(collections.map(\.id))
+        let ids = editorMemberships(baseline: baseline.collectionIDs, edited: edited.collectionIDs,
+                                    current: Set(document.collectionIDs))
         var baseline = baseline, edited = edited
-        baseline.collectionIDs = editorCollectionIDs(baseline.collectionIDs, current: currentIDs)
-        edited.collectionIDs = editorCollectionIDs(edited.collectionIDs, current: currentIDs)
+        baseline.collectionIDs = ids.baseline
+        edited.collectionIDs = ids.edited
         let titleWasEdited = edited.title != baseline.title
         let current = MetadataEdit(title: !document.titleIsCustom && titleWasEdited ? baseline.title : document.title,
                                    context: document.context, tags: document.tags,
-                                   collectionIDs: currentIDs)
+                                   collectionIDs: ids.current)
         let result = MetadataEdit.reconcile(baseline: baseline, edited: edited, current: current)
         guard result.conflicts.isEmpty else { return result.conflicts }
         let value = result.value
