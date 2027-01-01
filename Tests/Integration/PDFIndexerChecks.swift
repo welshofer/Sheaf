@@ -3327,14 +3327,29 @@ enum PDFIndexerChecks {
             throw Failure(description: "Orchards.pdf missing")
         }
         try require(orchards.processingState == .ready, "The wrapped-phrase fixture was not read: \(orchards.processingState)")
-        let hits = await indexer.search("\"annual orchard survey\"")
+        let query = "\"annual orchard survey\""
+        let hits = await indexer.search(query)
         try require(hits.map(\.id) == [orchards.id] && hits.first?.pageNumber == 2,
                     "A quoted phrase broken across a line was not found on its page: \(hits)")
         let spaced = await indexer.search("\"orchard  survey\"")
         try require(spaced.map(\.id) == [orchards.id] && spaced.first?.pageNumber == 2,
                     "A quoted phrase with extra spaces was not found on its page: \(spaced)")
+        let finder = PDFPassageFinder()
+        guard let snapshot = try await indexer.textSnapshot(for: orchards),
+              let match = try await finder.find(snapshot: snapshot, query: query, startingPage: 2,
+                                                after: nil, direction: .forward) else {
+            throw Failure(description: "Find lost the quoted phrase on its source page")
+        }
+        let page = try await finder.pageText(for: match, snapshot: snapshot)
+        let original = "annual orchard\nsurvey"
+        try require(match.cursor.page == 2 && match.matchedText == original &&
+                    page.copyText(selection: match.cursor.range) == original, "Find changed the wrapped phrase")
+        try require(try await finder.matchCounts(snapshot: snapshot, query: query) == [0, 1, 0],
+                    "The wrapped phrase was counted on the wrong page")
+        try require(try await finder.placeOnPage(of: match.cursor, snapshot: snapshot, query: query) == 1,
+                    "Find lost the position of the wrapped phrase")
         await indexer.stop()
-        print("PASS: a quoted phrase is found across a line break in a PDF's page text, with its page number")
+        print("PASS: a quoted phrase across a line break opens, counts and copies on its original page")
     }
 
     /// Typeset PDFs use U+2019 for an apostrophe and U+201C/U+201D around a phrase; a reader types

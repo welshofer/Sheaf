@@ -18,6 +18,45 @@ import Testing
     #expect(PassageSearch.terms("#leica type:pdf").isEmpty)
 }
 
+@Test func parsedPhrasesKeepOriginalWhitespaceAndOffsets() throws {
+    let query = "type:pdf \"machine learning\""
+    let terms = PassageSearch.terms(query)
+    let wrapped = "Machine \r\n\tlearn-\ning"
+    let text = "🐈 \(wrapped), machine learning. Machine assisted learning."
+    let first = try #require(try PassageSearch.range(in: text, terms: terms, matchingPhraseWhitespace: true))
+    #expect((text as NSString).substring(with: first) == wrapped)
+    let second = try #require(try PassageSearch.range(in: text, terms: terms, after: first, matchingPhraseWhitespace: true))
+    #expect((text as NSString).substring(with: second) == "machine learning")
+    #expect(try PassageSearch.range(in: text, terms: terms, after: second, direction: .backward,
+                                    matchingPhraseWhitespace: true) == first)
+    #expect(try PassageSearch.count(in: text, terms: terms, through: first, matchingPhraseWhitespace: true) == 1)
+    #expect(try PassageSearch.count(in: text, terms: terms, matchingPhraseWhitespace: true) == 2)
+    #expect(try PassageSearch.count(in: text, terms: terms) == 1)
+    #expect(SearchHighlight.ranges(in: text, query: query).map { String(text[$0]) } == [wrapped, "machine learning"])
+}
+
+@Test func phraseWhitespaceComposesWithLigaturesAndAccents() {
+    let phrase = "\u{FEFB}\u{A0}\t cafe\u{301}"
+    let text = "🐈 \(phrase)!"
+    let ranges = SearchHighlight.ranges(in: text, query: "\"لا cafe\"")
+    #expect(ranges.map { String(text[$0]) } == [phrase])
+    let trailing = SearchHighlight.ranges(in: "cat  \n dog", query: "\"cat \"")
+    #expect(trailing.map { String("cat  \n dog"[$0]) } == ["cat  \n "])
+}
+
+@Test func ignoredMarksDoNotDividePhraseWhitespace() throws {
+    let query = "\"cat dog\""
+    for mark in ["\u{064E}", "\u{05B0}", "\u{301}"] {
+        for separator in [" ", "\n"] {
+            let text = "cat \(mark)\(separator)dog"
+            #expect(SearchEngine.normalize(text) == "cat dog")
+            let ranges = SearchHighlight.ranges(in: text, query: query)
+            #expect(ranges.map { String(text[$0]) } == [text])
+            #expect(try PassageSearch.count(in: text, terms: PassageSearch.terms(query), matchingPhraseWhitespace: true) == 1)
+        }
+    }
+}
+
 @Test func backwardPassagesDoNotRescanAbsentTerms() throws {
     let text = String(repeating: "Leica M ", count: 5_000)
     var counts: [String: Int] = [:]

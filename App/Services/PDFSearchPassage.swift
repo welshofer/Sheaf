@@ -81,7 +81,7 @@ actor PDFPassageFinder {
             let match: PDFSearchPassage? = try autoreleasepool {
                 let page = try reader.page(number)
                 guard let range = try PassageSearch.range(in: page.text, terms: terms,
-                    after: bound, direction: direction),
+                    after: bound, direction: direction, matchingPhraseWhitespace: true),
                       let swiftRange = Range(range, in: page.text) else { return nil }
                 let start = page.text.index(swiftRange.lowerBound, offsetBy: -80, limitedBy: page.text.startIndex) ?? page.text.startIndex
                 // Keep evidence display bounded even for a very long quoted query.
@@ -112,7 +112,9 @@ actor PDFPassageFinder {
         let reader = try PageTextReader(snapshot)
         return try (1...snapshot.count).map { number in
             try Task.checkCancellation()
-            return try autoreleasepool { try PassageSearch.count(in: try reader.page(number).text, terms: terms) }
+            return try autoreleasepool {
+                try PassageSearch.count(in: try reader.page(number).text, terms: terms, matchingPhraseWhitespace: true)
+            }
         }
     }
 
@@ -121,7 +123,8 @@ actor PDFPassageFinder {
         let terms = PassageSearch.terms(query)
         guard !terms.isEmpty, (1...max(1, snapshot.count)).contains(cursor.page), snapshot.count > 0 else { return 0 }
         let reader = try PageTextReader(snapshot)
-        return try PassageSearch.count(in: try reader.page(cursor.page).text, terms: terms, through: cursor.range)
+        return try PassageSearch.count(in: try reader.page(cursor.page).text, terms: terms,
+                                       through: cursor.range, matchingPhraseWhitespace: true)
     }
 
     nonisolated static func digest(_ text: String) -> String {
