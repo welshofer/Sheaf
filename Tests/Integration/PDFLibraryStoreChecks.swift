@@ -1688,9 +1688,8 @@ private enum LibraryBeforePassages {
         let digestD = String(repeating: "d", count: 64), digestE = String(repeating: "e", count: 64)
         let source = try PDFLibraryStore(storageDirectory: directory.appendingPathComponent("A"))
         _ = source.reconcile(observed: [
-            try file("Paper.pdf", digestA), try file("Work/Report.pdf", digestB), try file("Scan.pdf", digestC),
-            try file("Gone.pdf", digestD)
-        ], scanIsComplete: true, at: day)
+            try file("Paper.pdf", digestA), try file("Scan.pdf", digestC), try file("Gone.pdf", digestD)
+        ], scanIsComplete: true, at: day.addingTimeInterval(-60))
         _ = source.reconcile(observed: [
             try file("Paper.pdf", digestA), try file("Work/Report.pdf", digestB), try file("Scan.pdf", digestC)
         ], scanIsComplete: true, at: day)
@@ -1711,6 +1710,12 @@ private enum LibraryBeforePassages {
 
         let export = source.exportMetadata(at: day)
         let data = try export.encoded()
+        try require(source.documents.first?.relativePath == "Work/Report.pdf" &&
+                    export.pdfs.map(\.relativePath) == ["Gone.pdf", "Paper.pdf", "Scan.pdf", "Work/Report.pdf"],
+                    "Export used library order or lost a missing or hidden PDF")
+        let reopenedSource = try PDFLibraryStore(storageDirectory: directory.appendingPathComponent("A"))
+        try require(try reopenedSource.exportMetadata(at: day).encoded() == data,
+                    "The same export changed after reopening the library")
         let text = String(decoding: data, as: UTF8.self)
         try require(try PDFLibraryExport.decode(data) == export, "An exported file did not read back as written")
         try require(export.pdfs.count == 4 && export.pdfs.allSatisfy { !$0.relativePath.hasPrefix("/") } &&
