@@ -890,6 +890,7 @@ final class PDFLibraryStore {
             byPath[path] = record
             changes.append((record, {
                 record.relativePath = path
+                record.byteCount = change.file.byteCount
                 record.fileModifiedAt = change.file.modifiedAt ?? record.fileModifiedAt
                 record.missingSince = nil
                 if !record.titleIsCustom { record.title = PDFLibraryPath.defaultTitle(for: path) }
