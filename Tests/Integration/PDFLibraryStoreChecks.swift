@@ -1633,6 +1633,13 @@ private enum LibraryBeforePassages {
     }
 
     @MainActor private static func collectionMembershipChangesOnlyMembership(_ directory: URL) throws {
+        // Native UUID ordering must match the order written by earlier builds.
+        let boundaries = ["00000000-0000-0000-0000-0000000000FF", "00000000-0000-0000-0000-000000000100",
+                          "80000000-0000-0000-0000-000000000000", "7FFFFFFF-FFFF-FFFF-FFFF-FFFFFFFFFFFF",
+                          "00000000-0000-0000-8000-000000000000", "00000000-0000-0000-7FFF-FFFFFFFFFFFF"]
+            .compactMap { UUID(uuidString: $0) }
+        try require(boundaries.count == 6 && boundaries.sorted() == boundaries.sorted(by: { $0.uuidString < $1.uuidString }),
+                    "Native UUID order differs from the saved membership order")
         let id: UUID, readingID: UUID, oldID: UUID
         do {
             let store = try PDFLibraryStore(storageDirectory: directory)
@@ -1670,7 +1677,8 @@ private enum LibraryBeforePassages {
         }
         let reopened = try PDFLibraryStore(storageDirectory: directory)
         guard let paper = reopened.document(id) else { throw Failure(description: "A PDF was not found after reopening") }
-        try require(Set(paper.collectionIDs) == [readingID, oldID] && paper.title == "My paper" && paper.titleIsCustom &&
+        let savedOrder = [readingID, oldID].sorted { $0.uuidString < $1.uuidString }
+        try require(paper.collectionIDs == savedOrder && paper.title == "My paper" && paper.titleIsCustom &&
                     paper.context == "Kept note" && paper.tags == ["kept"],
                     "A membership change did not persist, or changed other fields across a relaunch")
         print("PASS: one collection can be added to or removed from a PDF without touching its other fields")

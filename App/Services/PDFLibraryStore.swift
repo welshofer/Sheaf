@@ -933,7 +933,7 @@ final class PDFLibraryStore {
             document.titleIsCustom = !title.isEmpty && (keepWrittenTitle || title != fallback)
             document.context = context
             document.tags = TagNormalizer.normalize(tags)
-            document.collectionIDs = collectionIDs.intersection(existing).sorted { $0.uuidString < $1.uuidString }
+            document.collectionIDs = collectionIDs.intersection(existing).sorted()
         }
     }
 
@@ -946,7 +946,7 @@ final class PDFLibraryStore {
         let id = collection.id
         guard document.collectionIDs.contains(id) != isMember else { return true }
         return commit([document], reloads: false) {
-            if isMember { document.collectionIDs = (document.collectionIDs + [id]).sorted { $0.uuidString < $1.uuidString } }
+            if isMember { document.collectionIDs = (document.collectionIDs + [id]).sorted() }
             else { document.collectionIDs.removeAll { $0 == id } }
         }
     }
@@ -1073,7 +1073,7 @@ final class PDFLibraryStore {
             let tags = TagNormalizer.normalize(oldTags + entry.tags)
             let oldMemberships = Set(oldIDs)
             let memberships = oldMemberships.union(entry.collections.compactMap { membershipID($0) })
-            let collectionIDs = memberships == oldMemberships ? oldIDs : memberships.sorted { $0.uuidString < $1.uuidString }
+            let collectionIDs = memberships == oldMemberships ? oldIDs : memberships.sorted()
             guard title != oldTitle || titleIsCustom != wasCustom || notes != oldNotes ||
                   tags != oldTags || collectionIDs != oldIDs else { continue }
             changes.append((record, {
