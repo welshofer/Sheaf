@@ -344,6 +344,7 @@ final class SheafSession {
         var added = 0, skipped = 0, oversized = 0, waiting = 0, inFolder = 0
         var largeImages = 0, unreadableImages = 0
         var unverifiedProgress = false, notesInOtherFolder = false
+        var batchReadFailure: String?
         // Why a file could not be copied, as the store put it. A drain runs at every
         // activation, so the store's failure is held back here instead of asking
         // for an alert each time; the waiting line below says it instead.
@@ -359,7 +360,16 @@ final class SheafSession {
         do {
             for folder in try await queue.folders() {
                 try Task.checkCancellation()
-                guard let batch = try await queue.batchForImport(folder) else { continue }
+                let batch: IntakeValidation.Batch
+                do {
+                    guard let validated = try await queue.batchForImport(folder) else { continue }
+                    batch = validated
+                } catch let failure as IntakeQueue.BatchReadError {
+                    try Task.checkCancellation()
+                    // A temporarily locked batch stays intact while other shares finish.
+                    if batchReadFailure == nil { batchReadFailure = failure.reason }
+                    continue
+                }
                 let filenames = try batch.envelope.validatedFilenames()
                 let earlier: [String: IntakeQueue.AddedFile]
                 do {
@@ -502,6 +512,9 @@ final class SheafSession {
         if unverifiedProgress {
             notes.append("Sheaf kept shared items for retry because it couldn’t verify which files were already added.")
         }
+        if let batchReadFailure {
+            notes.append("Shared items are still waiting: " + batchReadFailure)
+        }
         if !notes.isEmpty {
             let sentences = notes.joined(separator: " ")
             sharedItemsMessage = added > 0 ? "Added \(added) \(added == 1 ? "PDF" : "PDFs"). " + sentences : sentences
@@ -511,6 +524,7 @@ final class SheafSession {
             sharedItemsMessage = nil
         }
         saidSharedItemsWait = waiting > 0 || inFolder > 0 || unverifiedProgress || notesInOtherFolder
+            || batchReadFailure != nil
         if added > 0 { indexer.start() }
     }
 

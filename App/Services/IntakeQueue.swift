@@ -41,14 +41,24 @@ actor IntakeQueue {
         return try IntakeValidation.read(folder: folder, expectedID: id)
     }
 
+    /// A retryable failure before publication. A failure moving an unsafe batch
+    /// into quarantine still propagates separately and stops the drain.
+    struct BatchReadError: Error {
+        let reason: String
+    }
+
     /// Only a known problem with the batch warrants taking it out of the inbox.
     /// Cancellation and read failures leave it in place for the next activation.
     func batchForImport(_ folder: URL) throws -> IntakeValidation.Batch? {
         do {
             return try validate(folder)
+        } catch is CancellationError {
+            throw CancellationError()
         } catch {
             try Task.checkCancellation()
-            guard error is IntakeValidation.ValidationError || error is IntakeEnvelope.IntakeError else { throw error }
+            guard error is IntakeValidation.ValidationError || error is IntakeEnvelope.IntakeError else {
+                throw BatchReadError(reason: error.localizedDescription)
+            }
             try quarantine(folder, reason: error.localizedDescription)
             return nil
         }

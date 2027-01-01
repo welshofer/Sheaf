@@ -51,6 +51,7 @@ enum PDFFolderChecks {
         try await sharedItemsMessageDescribesTheLatestShare(root.appendingPathComponent("FolderSharedMessage"))
         try await sharedItemsMessageCountsWhatWasTooLarge(root.appendingPathComponent("FolderSharedTooLarge"))
         try await cancelledShareValidationWaitsForRetry(root.appendingPathComponent("CancelledValidation"))
+        try await lockedShareDoesNotBlockOtherBatches(root.appendingPathComponent("LockedShare"))
         try await sharedBatchesTheExtensionDidNotWriteAreSetAside(root.appendingPathComponent("FolderSharedSetAside"))
         try await folderAnswersDuringAScan(root.appendingPathComponent("FolderDuringScan"))
         try await unreadableSubfoldersNeverLoseRecords(root.appendingPathComponent("FolderUnreadable"))
@@ -2245,6 +2246,60 @@ enum PDFFolderChecks {
                         says: "Added 2 PDFs. 2 shared items were too large to add.")
         await session.indexer.stop()
         print("PASS: the shared-items message says how many shared items were too large to add, for an image as for a PDF, beside what was added and what Sheaf does not keep, with out-of-range counts held in range")
+    }
+
+    private static func lockedShareDoesNotBlockOtherBatches(_ area: URL) async throws {
+        guard getuid() != 0 else {
+            print("SKIP: the locked share check needs a non-root user")
+            return
+        }
+        let files = area.appendingPathComponent("Files"), inbox = area.appendingPathComponent("Inbox", isDirectory: true)
+        let manager = FileManager.default
+        try manager.createDirectory(at: files, withIntermediateDirectories: true)
+        let suite = "Sheaf.LockedShare." + UUID().uuidString
+        defer { UserDefaults(suiteName: suite)?.removePersistentDomain(forName: suite) }
+        let session = try SheafSession(storageDirectory: area.appendingPathComponent("Library"),
+                                       preferences: UserDefaults(suiteName: suite)!, intakeDirectory: inbox)
+        session.indexer.pause()
+        try require(await session.store.connectFolder(files), "Cannot open the locked share fixture")
+        let queue = IntakeQueue(root: inbox)
+        for name in ["Map", "Chart"] {
+            let id = UUID(), folder = inbox.appendingPathComponent(id.uuidString)
+            let filename = "0-\(name).pdf"
+            try write(name, to: folder.appendingPathComponent(filename))
+            try JSONEncoder().encode(IntakeEnvelope(id: id, context: name, filenames: [filename]))
+                .write(to: folder.appendingPathComponent("manifest.json"))
+        }
+        let order = try await queue.folders()
+        try require(order.count == 2, "Missing a share fixture")
+        let locked = order[0], manifest = locked.appendingPathComponent("manifest.json")
+        let bytes = try Data(contentsOf: manifest)
+        let permissions = try manager.attributesOfItem(atPath: manifest.path)[.posixPermissions] ?? 0o600
+        try manager.setAttributes([.posixPermissions: 0o000], ofItemAtPath: manifest.path)
+        defer { try? manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: manifest.path) }
+        try require(try await queue.folders().first == locked, "The locked share must be first")
+        for _ in 0..<2 {
+            await session.addSharedItems()
+            try require(try manager.contentsOfDirectory(atPath: inbox.path) == [locked.lastPathComponent] &&
+                        session.store.documents.count == 1 && session.sharedItemsMessage?.contains("Shared items are still waiting") == true,
+                        "The locked share blocked a healthy share, moved, or lost its waiting message")
+        }
+        try manager.setAttributes([.posixPermissions: permissions], ofItemAtPath: manifest.path)
+        try require(try Data(contentsOf: manifest) == bytes, "The unreadable manifest changed")
+        await session.addSharedItems()
+        await session.addSharedItems()
+        try require(try manager.contentsOfDirectory(atPath: inbox.path).isEmpty &&
+                    manager.contentsOfDirectory(atPath: files.path).sorted() == ["Chart.pdf", "Map.pdf"] &&
+                    session.store.documents.count == 2 && session.sharedItemsMessage == nil,
+                    "A retry replayed a file or left an unfinished share")
+        for record in session.store.documents {
+            let name = record.context
+            try require(try record.relativePath == name + ".pdf" &&
+                        Data(contentsOf: files.appendingPathComponent(record.relativePath)) == Data(name.utf8),
+                        "An independent share lost its note or bytes")
+        }
+        await session.indexer.stop()
+        print("PASS: a locked share leaves other batches free to finish and retries once access returns")
     }
 
     private static func cancelledShareValidationWaitsForRetry(_ area: URL) async throws {
