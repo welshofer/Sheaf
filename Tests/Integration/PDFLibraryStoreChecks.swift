@@ -72,6 +72,7 @@ private enum LibraryBeforePassages {
             .appendingPathComponent("SheafStoreChecks-" + UUID().uuidString, isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         try scansKeepPersonalFields(root.appendingPathComponent("Scans"))
+        try mixedScanKeepsRecordIdentity(root.appendingPathComponent("MixedScan"))
         try editsPersistAcrossLaunches(root.appendingPathComponent("Edits"))
         try passagesInExistingLibrary(root.appendingPathComponent("PassageMigration"))
         try await savedPassagesFollowTheirRecord(root.appendingPathComponent("Passages"))
@@ -1294,6 +1295,41 @@ private enum LibraryBeforePassages {
         }
         try require(probe.received == 1, "The memory-pressure callback did not arrive exactly once on MainActor")
         print("PASS: the production memory-pressure callback safely crosses from a global dispatch queue to MainActor")
+    }
+
+    @MainActor private static func mixedScanKeepsRecordIdentity(_ directory: URL) throws {
+        let originalID: UUID, keptID: UUID
+        do {
+            let store = try PDFLibraryStore(storageDirectory: directory)
+            store.reconcile(observed: [try file("Original.pdf", digestA), try file("Kept.pdf", digestB)],
+                            scanIsComplete: true, at: day)
+            guard let original = store.documents.first(where: { $0.relativePath == "Original.pdf" }),
+                  let kept = store.documents.first(where: { $0.relativePath == "Kept.pdf" }) else {
+                throw Failure(description: "Initial scan lost a PDF")
+            }
+            originalID = original.id
+            keptID = kept.id
+            try require(store.update(original, title: "My title", context: "My note", tags: [], collectionIDs: []),
+                        "Could not annotate the original")
+            let observed = try [file("Z.pdf", digestA), file("Kept.pdf", digestB, bytes: 250),
+                                file("A.pdf", digestA), file("Z.pdf", digestA)]
+            store.reconcile(observed: observed, scanIsComplete: true)
+            try require(kept.byteCount == 250 && original.byteCount == 100 && original.relativePath == "A.pdf",
+                        "The scan applied a measurement or a move to the wrong PDF")
+            let revision = store.revision
+            let repeated = store.reconcile(observed: observed, scanIsComplete: true)
+            try require(repeated?.isEmpty == true && store.revision == revision, "A repeated scan changed the catalog")
+        }
+        let reopened = try PDFLibraryStore(storageDirectory: directory)
+        guard let original = reopened.document(originalID), let kept = reopened.document(keptID),
+              let copy = reopened.documents.first(where: { $0.relativePath == "Z.pdf" }) else {
+            throw Failure(description: "The mixed scan did not persist all three PDFs")
+        }
+        try require(reopened.documents.count == 3 && kept.relativePath == "Kept.pdf" && kept.byteCount == 250 &&
+                    original.relativePath == "A.pdf" && original.title == "My title" && original.context == "My note" &&
+                    copy.id != originalID && copy.context.isEmpty && copy.title == "Z",
+                    "A new copy displaced an existing PDF or inherited its notes")
+        print("PASS: a mixed scan updates the right record and keeps a moved PDF separate from its new copy after reopening")
     }
 
     @MainActor private static func scansKeepPersonalFields(_ directory: URL) throws {

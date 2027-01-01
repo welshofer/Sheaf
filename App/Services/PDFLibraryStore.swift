@@ -841,11 +841,13 @@ final class PDFLibraryStore {
     /// never removed. Returns nil if the changes could not be saved.
     @discardableResult
     func reconcile(observed: [PDFFileObservation], scanIsComplete: Bool, at date: Date = .now) -> PDFLibraryPlan? {
-        let plan = PDFLibraryPlan.make(known: documents.map(\.known), observed: observed,
-                                       scanIsComplete: scanIsComplete)
-        let byPath = Dictionary(documents.map { ($0.relativePath, $0) }, uniquingKeysWith: { first, _ in first })
+        let records = documents
+        let known = records.map(\.known)
+        let plan = PDFLibraryPlan.make(known: known, observed: observed, scanIsComplete: scanIsComplete)
+        // Use the same paths and first-record precedence as the planner. After
+        // present files are checked, reserve new destinations in this lookup too.
+        var byPath = Dictionary(zip(known.lazy.map(\.relativePath), records), uniquingKeysWith: { first, _ in first })
         var changes: [(PDFRecord, () -> Void)] = []
-        var occupied = Set(byPath.keys)
 
         for file in plan.present {
             guard let record = byPath[file.relativePath] else { continue }
@@ -877,7 +879,8 @@ final class PDFLibraryStore {
         }
         for change in plan.moved {
             let path = change.file.relativePath
-            guard let record = documentsByID[change.id], occupied.insert(path).inserted else { continue }
+            guard let record = documentsByID[change.id], byPath[path] == nil else { continue }
+            byPath[path] = record
             changes.append((record, {
                 record.relativePath = path
                 record.fileModifiedAt = change.file.modifiedAt ?? record.fileModifiedAt
@@ -890,8 +893,10 @@ final class PDFLibraryStore {
             changes.append((record, { record.missingSince = date }))
         }
         let additions: [PDFRecord] = plan.added.compactMap { file in
-            guard let digest = file.sha256, occupied.insert(file.relativePath).inserted else { return nil }
-            return PDFRecord(file: file, sha256: digest, addedAt: date)
+            guard let digest = file.sha256, byPath[file.relativePath] == nil else { return nil }
+            let record = PDFRecord(file: file, sha256: digest, addedAt: date)
+            byPath[file.relativePath] = record
+            return record
         }
 
         guard !changes.isEmpty || !additions.isEmpty else { return plan }
