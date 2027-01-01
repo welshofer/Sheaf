@@ -182,7 +182,7 @@ actor PageTextStore {
         var metadata = reader.manifest.metadata
         if let insights = reader.manifest.insights, insights.version == DocumentInsights.currentVersion {
             let pages = try PageTextReader(snapshot)
-            try insights.validate(originalSHA256: metadata.originalSHA256, totalPages: snapshot.count) { try pages.page($0).text }
+            try pages.validate(insights, originalSHA256: metadata.originalSHA256)
             metadata.insights = insights
         }
         return .init(metadata: metadata, snapshot: snapshot, legacyPages: try encodedPages(snapshot))
@@ -257,6 +257,19 @@ final class PageTextReader {
     func page(_ number: Int) throws -> ExtractedPage {
         guard number > 0, number <= snapshot.count else { throw PageTextError.invalidCheckpoint }
         return try database.page(generation: snapshot.generation, number: number).page
+    }
+    func validate(_ insights: DocumentInsights, originalSHA256: String) throws {
+        // Adjacent quotes can share one verified page from this immutable snapshot.
+        // Drop it before reading another page, and never keep it across validations.
+        var last: ExtractedPage?
+        try insights.validate(originalSHA256: originalSHA256, totalPages: snapshot.count) { number in
+            try Task.checkCancellation()
+            if let last, last.number == number { return last.text }
+            last = nil
+            let loaded = try page(number)
+            last = loaded
+            return loaded.text
+        }
     }
     func verifiedPage(_ number: Int) throws -> (page: ExtractedPage, digest: String?) {
         guard number > 0, number <= snapshot.count else { throw PageTextError.invalidCheckpoint }

@@ -299,6 +299,20 @@ enum PDFIndexerChecks {
         let pages = samples.enumerated().map { ExtractedPage(number: $0.offset + 1, text: $0.element) }
         let saved = try await store.append(pages, to: store.begin(from: nil))
         let reader = try PageTextReader(saved)
+        let digest = String(repeating: "a", count: 64)
+        let evidence = [(1, "plain"), (1, "text"), (4, "é"), (1, "plain text")].map { number, quote in
+            KeywordEvidence(term: quote, label: quote, score: 1, pageNumber: number, snippet: quote, source: "text")
+        }
+        var insights = DocumentInsights(originalSHA256: digest, keywords: evidence, sampledPages: 2, totalPages: samples.count)
+        try reader.validate(insights, originalSHA256: digest)
+        insights.keywords[1].snippet = "é"
+        do {
+            try reader.validate(insights, originalSHA256: digest)
+            try require(false, "An invalid second quote on the same page was accepted")
+        } catch SyncRecordError.invalidRecord { }
+        insights.keywords = evidence
+        try reader.validate(insights, originalSHA256: digest)
+        print("PASS: every keyword quote is checked against its own saved page, including repeated pages")
         for number in 1...samples.count {
             let (page, digest) = try reader.verifiedPage(number)
             let plain = try reader.page(number)
