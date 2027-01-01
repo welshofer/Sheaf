@@ -60,6 +60,47 @@ enum PDFIndexerChecks {
         return (store, indexer)
     }
 
+    private static func savedPageTotalsMustBeValid(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = PageTextStore(url: root.appendingPathComponent("Totals.sqlite"))
+        let empty = try await store.begin(from: nil)
+        let page = try await store.append([ExtractedPage(number: 1, text: "One")], to: empty)
+        func change(_ sql: String) throws {
+            var connection: OpaquePointer?
+            defer { sqlite3_close(connection) }
+            try require(sqlite3_open_v2(page.databaseURL.path, &connection, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(connection, sql, nil, nil, nil) == SQLITE_OK && sqlite3_changes(connection) == 1,
+                        "Could not set up the saved page totals")
+        }
+        func update(_ values: String) throws {
+            try change("UPDATE revisions SET \(values) WHERE revision='\(page.revision)'")
+        }
+        for fault in ["count=1.5", "count='x'", "bytes=3.5", "bytes='x'", "readable=2", "readable=0.5",
+                      "count=0", "bytes=0", "count=2", "count=\(Int.max)"] {
+            try update(fault)
+            do {
+                _ = try await store.snapshot(revision: page.revision)
+                throw Failure(description: "Accepted a damaged saved page total: \(fault)")
+            } catch PageTextError.invalidCheckpoint {}
+            try update("count=1,bytes=3,readable=1")
+        }
+        let restored = try await store.snapshot(revision: page.revision)
+        let zero = try await store.snapshot(revision: empty.revision)
+        try require(restored?.count == 1 && restored?.textBytes == 3 && restored?.hasReadableText == true &&
+                    zero?.count == 0, "Valid page totals did not reopen")
+
+        try change("UPDATE pages SET number=10000 WHERE number=1")
+        try update("count=10000")
+        guard let sparse = try await store.snapshot(revision: page.revision) else {
+            throw Failure(description: "Missing synthetic Find fixture")
+        }
+        do {
+            _ = try await PDFPassageFinder().matchCounts(snapshot: sparse, query: "One")
+            throw Failure(description: "Find reported counts over missing pages")
+        } catch PageTextError.invalidCheckpoint {}
+        print("PASS: saved page totals reject wrong types, impossible sizes and missing last pages, and Find rejects gaps")
+    }
+
     private static func resumeRequiresEverySavedPage(root: URL) async throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         func change(_ database: URL, _ sql: String) throws {
@@ -1247,6 +1288,7 @@ enum PDFIndexerChecks {
     }
 
     static func run(root: URL) async throws {
+        try await savedPageTotalsMustBeValid(root: root.appendingPathComponent("SavedPageTotals"))
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
         try await incrementalIndexing(root: root.appendingPathComponent("IncrementalIndexing"))

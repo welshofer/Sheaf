@@ -373,14 +373,29 @@ private final class PageTextDatabase {
         return String(decoding: UnsafeBufferPointer(start: bytes, count: Int(sqlite3_column_bytes(query, column))), as: UTF8.self)
     }
     func snapshot(_ revision: String) throws -> PageTextRevision? {
-        let query = try statement("SELECT generation,count,bytes,readable FROM revisions WHERE revision=?", [revision])
+        // A generation may have grown past this revision. Check its last promised page
+        // by key, leaving verification of individual pages to the reader.
+        let query = try statement("""
+            SELECT generation,count,bytes,readable,
+                   r.count=0 OR EXISTS (SELECT 1 FROM pages p WHERE p.generation=r.generation AND p.number=r.count)
+            FROM revisions r WHERE revision=?
+            """, [revision])
         defer { sqlite3_finalize(query) }
         let status = sqlite3_step(query)
         if status == SQLITE_DONE { return nil }
         guard status == SQLITE_ROW else { throw failure(status) }
-        let generation = text(query, 0), count = Int(sqlite3_column_int64(query, 1)), bytes = Int(sqlite3_column_int64(query, 2))
-        guard UUID(uuidString: generation) != nil, count >= 0, bytes >= 0, bytes <= DerivedIndex.maximumTextBytes else { throw PageTextError.invalidCheckpoint }
-        return .init(databaseURL: url, generation: generation, revision: revision, count: count, textBytes: bytes, hasReadableText: sqlite3_column_int(query, 3) != 0)
+        // SQLite converts fractions and nonnumeric text to integers on request. Check
+        // the stored types first. The search index reads page numbers as signed Int32.
+        guard sqlite3_column_type(query, 1) == SQLITE_INTEGER, sqlite3_column_type(query, 2) == SQLITE_INTEGER,
+              sqlite3_column_type(query, 3) == SQLITE_INTEGER else { throw PageTextError.invalidCheckpoint }
+        let generation = text(query, 0), count = Int(sqlite3_column_int64(query, 1))
+        let bytes = Int(sqlite3_column_int64(query, 2)), readable = sqlite3_column_int64(query, 3)
+        guard UUID(uuidString: generation) != nil, (0...Int(Int32.max)).contains(count),
+              (0...DerivedIndex.maximumTextBytes).contains(bytes), (0...1).contains(readable),
+              count > 0 || bytes == 0, bytes > 0 || readable == 0,
+              sqlite3_column_int(query, 4) != 0 else { throw PageTextError.invalidCheckpoint }
+        return .init(databaseURL: url, generation: generation, revision: revision, count: count,
+                     textBytes: bytes, hasReadableText: readable == 1)
     }
     func page(generation: String, number: Int) throws -> ExtractedPage {
         try Task.checkCancellation()
