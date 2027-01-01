@@ -61,6 +61,45 @@ enum PDFIndexerChecks {
         return (store, indexer)
     }
 
+    private static func rereadRepairsSharedText(root: URL) async throws {
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let store = PageTextStore(url: root.appendingPathComponent("Reread.sqlite"))
+        let pages = [ExtractedPage(number: 1, text: "Maple"), .init(number: 2, text: ""), .init(number: 3, text: "Maple")]
+        let source = try await store.append(pages, to: store.begin(from: nil))
+        do {
+            var db: OpaquePointer?
+            defer { sqlite3_close(db) }
+            let damage = """
+                UPDATE bodies SET body=x'626164' WHERE digest=(SELECT digest FROM pages WHERE number=1);
+                CREATE TRIGGER protect_empty BEFORE UPDATE ON bodies WHEN length(OLD.body)=0
+                BEGIN SELECT RAISE(ABORT,'Updated a healthy shared body'); END;
+                """
+            try require(sqlite3_open_v2(source.databaseURL.path, &db, SQLITE_OPEN_READWRITE, nil) == SQLITE_OK &&
+                        sqlite3_exec(db, damage, nil, nil, nil) == SQLITE_OK && sqlite3_changes(db) == 1,
+                        "Could not damage the shared text fixture")
+        }
+        let reader = try PageTextReader(source)
+        func requireDamage() throws {
+            do {
+                _ = try reader.page(1)
+                throw Failure(description: "Read damaged text before a successful retry")
+            } catch PageTextError.invalidCheckpoint {}
+        }
+        try requireDamage()
+        let empty = try await store.begin(from: nil)
+        do {
+            _ = try await store.append([pages[0], pages[2]], to: empty)
+            throw Failure(description: "Accepted a gap during a retry")
+        } catch PageTextError.invalidCheckpoint {}
+        try requireDamage()
+        let retry = try await store.append(pages, to: empty)
+        let previous = try reader.window(startingAt: 0)
+        let current = try PageTextReader(retry).window(startingAt: 0)
+        try require(previous == pages && current == pages && source.generation != retry.generation,
+                    "A full reread left shared text unreadable")
+        print("PASS: rereading restores shared text on commit and leaves healthy bodies unchanged")
+    }
+
     private static func savedPageTotalsMustBeValid(root: URL) async throws {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         let store = PageTextStore(url: root.appendingPathComponent("Totals.sqlite"))
@@ -1311,6 +1350,7 @@ enum PDFIndexerChecks {
 
     static func run(root: URL) async throws {
         try savedPageDigestFormat()
+        try await rereadRepairsSharedText(root: root.appendingPathComponent("RereadText"))
         try await savedPageTotalsMustBeValid(root: root.appendingPathComponent("SavedPageTotals"))
         try await resumeRequiresEverySavedPage(root: root.appendingPathComponent("ResumePrefix"))
         try await cacheFileBoundaries(root: root.appendingPathComponent("CacheFileBoundaries"))
