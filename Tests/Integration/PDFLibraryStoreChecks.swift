@@ -84,6 +84,7 @@ private enum LibraryBeforePassages {
         try archivedMembershipFollowsTheSavedPDF(root.appendingPathComponent("EditorArchives"))
         try editorSaveIsNotStoppedByARenameOrADeletedCollection(root.appendingPathComponent("EditorSaves"))
         try collectionMembershipChangesOnlyMembership(root.appendingPathComponent("Membership"))
+        try exportedCollectionOrder(root.appendingPathComponent("ExportOrder"))
         try customTitleMatchesFilename(root.appendingPathComponent("EqualTitle"))
         try exportedMetadataImportsIntoAnotherLibrary(root.appendingPathComponent("Export"))
         try importCountsComeFromTheFile(root.appendingPathComponent("ImportCounts"))
@@ -1645,6 +1646,27 @@ private enum LibraryBeforePassages {
                     paper.context == "Kept note" && paper.tags == ["kept"],
                     "A membership change did not persist, or changed other fields across a relaunch")
         print("PASS: one collection can be added to or removed from a PDF without touching its other fields")
+    }
+
+    @MainActor private static func exportedCollectionOrder(_ directory: URL) throws {
+        let store = try PDFLibraryStore(storageDirectory: directory)
+        _ = store.reconcile(observed: [try file("Atlas.pdf", digestA), try file("Notes.pdf", digestB)],
+                            scanIsComplete: true, at: day)
+        let names = ["Shelf 10", "Åland", "Shelf 2", "東京", "Élan"]
+        let entries = names.map { PDFLibraryExport.CollectionEntry(name: $0, archived: $0 == "Shelf 2") }
+        let papers = store.documents.map {
+            PDFLibraryExport.PDFEntry(sha256: $0.sha256, relativePath: $0.relativePath, title: nil, notes: "", tags: [],
+                                      collections: $0.sha256 == digestA ? names : ["Élan"])
+        }
+        let change = store.importMetadata(PDFLibraryExport(exportedAt: day, collections: entries, pdfs: papers), at: day)
+        try require(change?.filled == 2 && change?.collectionsCreated == names.count, "Collection order setup failed")
+        let expected = names.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
+        let export = store.exportMetadata(at: day)
+        try require(export.pdfs.map(\.collections) == [expected, ["Élan"]] && export.collections.map(\.name) == expected &&
+                    export.collections.filter(\.archived).map(\.name) == ["Shelf 2"], "Export changed membership order")
+        let reopened = try PDFLibraryStore(storageDirectory: directory)
+        try require(try reopened.exportMetadata(at: day).encoded() == export.encoded(), "Collection order changed on reopen")
+        print("PASS: exported memberships keep localized order and archived names across launches")
     }
 
     @MainActor private static func customTitleMatchesFilename(_ directory: URL) throws {
