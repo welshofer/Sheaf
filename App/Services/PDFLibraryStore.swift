@@ -223,19 +223,15 @@ final class PDFLibraryStore {
     func refresh() throws {
         reloadCount += 1
         let context = container.mainContext
-        // Reading a field from a record costs far more than comparing two values,
-        // and a sort compares each record many times. So both sort fields are read
-        // once for each record, and `listOrder` sorts those without the records.
-        // The order is the same.
+        // A sort compares each record many times. Read the SwiftData fields
+        // once per record and compare the captured values instead.
         let fetched = try context.fetch(FetchDescriptor<PDFRecord>())
         let records = Self.listOrder(of: fetched.map { sortKey(of: $0) }).map { fetched[$0] }
-        var shelves = try context.fetch(FetchDescriptor<PDFCollectionRecord>())
-        shelves.sort {
-            let order = $0.name.localizedStandardCompare($1.name)
-            return order != .orderedSame ? order == .orderedAscending : $0.id.uuidString < $1.id.uuidString
-        }
+        let shelves = try context.fetch(FetchDescriptor<PDFCollectionRecord>())
+        let keys = shelves.map { (name: $0.name, id: $0.id) }
+        let ordered = Self.collectionOrder(of: keys).map { shelves[$0] }
         documents = records
-        collections = shelves
+        collections = ordered
         // Each record's ID is read once, for both lookups.
         let ids = records.map(\.id)
         documentsByID = Dictionary(zip(ids, records), uniquingKeysWith: { first, _ in first })
@@ -260,6 +256,13 @@ final class PDFLibraryStore {
             keys[$0].addedAt != keys[$1].addedAt
                 ? keys[$0].addedAt > keys[$1].addedAt
                 : keys[$0].relativePath < keys[$1].relativePath
+        }
+    }
+
+    nonisolated static func collectionOrder(of keys: [(name: String, id: UUID)]) -> [Int] {
+        keys.indices.sorted {
+            let order = keys[$0].name.localizedStandardCompare(keys[$1].name)
+            return order != .orderedSame ? order == .orderedAscending : keys[$0].id.uuidString < keys[$1].id.uuidString
         }
     }
 
