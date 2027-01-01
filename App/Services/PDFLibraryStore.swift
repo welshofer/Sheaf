@@ -952,19 +952,35 @@ final class PDFLibraryStore {
     /// its content hash and its path in the folder. Titles are listed only when
     /// the user wrote them. No PDF contents and no absolute paths are included.
     func exportMetadata(at date: Date = .now) -> PDFLibraryExport {
-        let names = Dictionary(collections.map { ($0.id, $0.name) }, uniquingKeysWith: { first, _ in first })
+        let shelves = collections.map { (id: $0.id, entry: PDFLibraryExport.CollectionEntry(name: $0.name, archived: $0.isArchived)) }
+        let names = Dictionary(shelves.map { ($0.id, $0.entry.name) }, uniquingKeysWith: { first, _ in first })
+        // Compare names once per export, only if a PDF has multiple memberships.
+        // Equal ranks preserve the input order of names that sort together.
+        lazy var ranked: [UUID: (name: String, rank: Int)] = {
+            var result: [UUID: (name: String, rank: Int)] = [:]
+            var previous: String?
+            var rank = 0
+            for (id, name) in names.sorted(by: { $0.value.localizedStandardCompare($1.value) == .orderedAscending }) {
+                if let previous, previous.localizedStandardCompare(name) != .orderedSame { rank += 1 }
+                result[id] = (name, rank)
+                previous = name
+            }
+            return result
+        }()
+        func membershipNames(_ ids: [UUID]) -> [String] {
+            guard ids.count > 1 else { return ids.compactMap { names[$0] } }
+            return ids.compactMap { ranked[$0] }.sorted { $0.rank < $1.rank }.map(\.name)
+        }
+
         // Sort the snapshots so comparisons never reread SwiftData fields.
         var pdfs = documents.map { record in
             PDFLibraryExport.PDFEntry(
                 sha256: record.sha256, relativePath: record.relativePath,
                 title: record.titleIsCustom ? record.title : nil, notes: record.context, tags: record.tags,
-                collections: record.collectionIDs.compactMap { names[$0] }
-                    .sorted { $0.localizedStandardCompare($1) == .orderedAscending })
+                collections: membershipNames(record.collectionIDs))
         }
         pdfs.sort { $0.relativePath != $1.relativePath ? $0.relativePath < $1.relativePath : $0.sha256 < $1.sha256 }
-        return PDFLibraryExport(exportedAt: date,
-                                collections: collections.map { .init(name: $0.name, archived: $0.isArchived) },
-                                pdfs: pdfs)
+        return PDFLibraryExport(exportedAt: date, collections: shelves.map(\.entry), pdfs: pdfs)
     }
 
     /// Adds what an exported file holds to this library, never replacing what
