@@ -1141,6 +1141,22 @@ func quotedCaptureDateTextRemainsLiteral(_ phrase: String) {
     }
 }
 
+@Test func tagSuggestionsSkipActiveFiltersBeforeApplyingTheLimit() {
+    let counts = SearchSuggestions.TagCounts(["cafe", "Café", "CAFE", "camera bag", "Camera Bag", "camera"])
+    let head = "after:2026-01-01  #Café\t#«Camera  bag»\n"
+    let offered = SearchSuggestions.tagCompletions(for: head + "#ca", limit: 1) { counts }
+    #expect(offered.map(\.completion) == [head + "#camera "])
+    for option in offered {
+        #expect(SearchQuery(option.completion).tags == ["cafe", "camera bag", "camera"])
+    }
+    #expect(SearchSuggestions.tagCompletions(for: head + "#camera #") { counts }.isEmpty)
+    // A hash in a phrase or in the middle of a word is not a filter.
+    for literal in ["\"#Café\" ", "map#cafe ", "«#camera bag» "] {
+        let tags = SearchSuggestions.tagCompletions(for: literal + "#ca") { counts }
+        #expect(tags.map(\.tag) == ["cafe", "camera bag", "camera"])
+    }
+}
+
 @Test func suggestionLimitCountsOnlyUsableFiltersInRankOrder() {
     let blocked = "Read \"all\" “words” «copy»"
     let tags = Array(repeating: blocked, count: 5) +
