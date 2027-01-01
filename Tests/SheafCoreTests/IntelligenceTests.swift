@@ -45,6 +45,26 @@ private let insightDigest = String(repeating: "a", count: 64)
     }
 }
 
+@Test func topicOverlapIncludesTheNinetyPercentBoundaryAndRequiresRelatedNames() throws {
+    for shift in [1, 2] {
+        let documents = (0..<25).map { n -> InsightDocument in
+            var terms = n < 19 ? ["oak", "sun"] : []
+            if n >= shift && n < shift + 19 { terms.append("oaks") }
+            let words = terms.map {
+                KeywordEvidence(term: $0, label: $0, score: 10, pageNumber: 1, snippet: $0, source: "text")
+            }
+            return InsightDocument(id: UUID(), insights: DocumentInsights(originalSHA256: insightDigest,
+                keywords: words, sampledPages: 1, totalPages: 1))
+        }
+        // Eighteen shared members out of twenty, then seventeen out of twenty-one.
+        let expected = shift == 1 ? ["oak", "sun"] : ["oak", "oaks", "sun"]
+        let topics = try LibraryOrganizer.organize(documents).collections
+        #expect(topics.map(\.id) == expected)
+        #expect(topics.allSatisfy { $0.members.count == 19 })
+        #expect(try LibraryOrganizer.organize(documents.reversed()).collections == topics)
+    }
+}
+
 @Test func extractsGroundedKeywordsAndUnifiesAcronyms() throws {
     let pages = [ExtractedPage(number: 1, text: "Machine learning supports this workflow. ML and LLMs are useful. Large language models improve document retrieval. Leica photography uses careful lighting. Leica photography rewards practice.")]
     let result = try KeywordExtractor.extract(originalSHA256: insightDigest, filename: "Machine-learning-Leica.pdf", pages: pages)
